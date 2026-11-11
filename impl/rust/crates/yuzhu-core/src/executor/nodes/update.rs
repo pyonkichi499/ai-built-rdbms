@@ -9,7 +9,9 @@
 //! `recheck.qual` と代入式（`recheck.new_values`）を評価し直して、やり直す。RR は 40001。
 
 use crate::error::{Error, Result};
-use crate::executor::dml::{RowChecker, already_modified, tid_at, update_with_indexes};
+use crate::executor::dml::{
+    RowChecker, already_modified, eval_returning, tid_at, update_with_indexes,
+};
 use crate::executor::eval::{eval, eval_pred};
 use crate::executor::nodes::lock_rows::{replace_target, serialize_failure};
 use crate::executor::{BoxedExecutor, ExecCtx, Executor};
@@ -117,6 +119,7 @@ impl UpdateExec {
     }
 
     /// 1 行を更新する。RETURNING があり、更新した行ならその行を返す。
+    #[allow(clippy::too_many_lines)]
     fn update_one(&mut self, input: &Row, ctx: &mut ExecCtx<'_>) -> Result<Option<Row>> {
         let mut new = self.new_row(input)?;
         let mut cur_tid = tid_at(input, self.n_user_cols)?;
@@ -125,13 +128,13 @@ impl UpdateExec {
         let w = ctx.write_ctx()?;
         let snap = ctx.snapshot;
         let rr = ctx.xact_snapshot.is_some();
-        loop {
+        let new_tid = loop {
             ctx.check_interrupts()?;
             let out = update_with_indexes(ctx, &self.rel, &w, snap, cur_tid, &old, &new, None)?;
             match out.result {
                 TmResult::Ok => {
                     self.count += 1;
-                    break;
+                    break out.new_tid;
                 }
                 TmResult::SelfModified { cmax } => {
                     if cmax != w.cid {
@@ -207,15 +210,24 @@ impl UpdateExec {
                     )));
                 }
             }
-        }
+        };
         let Some(returning) = &self.returning else {
             return Ok(None);
         };
-        returning
-            .iter()
-            .map(|e| eval(e, &new, ctx))
-            .collect::<Result<Row>>()
-            .map(Some)
+        let tail = input
+            .get(self.n_user_cols + 1 + self.assigned.len()..)
+            .unwrap_or(&[]);
+        eval_returning(
+            ctx,
+            returning,
+            (&self.rel, &w),
+            (
+                new_tid.ok_or_else(|| Error::internal("update returned no new tid"))?,
+                false,
+            ),
+            (&new, tail),
+        )
+        .map(Some)
     }
 }
 

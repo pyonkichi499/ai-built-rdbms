@@ -369,3 +369,12 @@
 - **M5-SP-Q8 isolation の `savepoint-wait` から、一意検査の待ちの permutation を外した。** 一意検査の待ちが実行器に未配線（`unique-wait` と同じ既知の失敗）のため。配線後に足すこと。
 - **M5-SP-Q9 FOREIGN KEY の DDL が未実装なので、FK と SAVEPOINT の組み合わせの slt は入れていない。** FK が入ったら「ROLLBACK TO した親の行は子から参照できない」「RELEASE した子の行が親の削除を止める」を足す。
 - **M5-SP-Q10 `--protocol extended` の slt は yuzhu がバイナリ形式未対応のため未確認。** simple では yuzhu / pg とも通る。
+## M5: RETURNING の解禁で決めたこと（2026-11-11 JST。推奨案で進めた）
+
+- **M5-RET-Q1 `RETURNING_ENABLED` を true にした（M4-Q24 の解禁条件を満たした）。** INSERT / UPDATE / DELETE の RETURNING が Simple / Extended の両方で行を返す（Extended は Parse の Describe で RowDescription、Execute で DataRow。COPY は対象外のまま）。
+- **M5-RET-Q2 FROM / USING の列と副問い合わせも RETURNING に書ける（KD-26 を解消、05-Q4 の「変えたい場合」を採用）。** 論理プランの `returning` を `LReturning { exprs: LExpr, row_cols }` にして、`row_cols`（書いた行の列。対象表のユーザー列 ++ システム列 6 個）を `defines` に入れた。式は対象表の列を `row_cols`、FROM / USING の列を入力の隠し列（`recheck.extra_cols`。無ければ作る）で参照し、物理化で `row_cols ++ extra_cols` の位置に降ろす。実行器の評価行は `対象表の行 ++ システム列 6 個 ++ 入力の隠し列` を `eval_returning` が組み立てる。相関副問い合わせは対象表の「更新後の値」を見る（スコープの `rte 0` を `row_cols` に向け替えて下ろす）。副問い合わせはその文のスナップショットで評価される。
+- **M5-RET-Q3 システム列の値。** `ctid` は書いた版（DELETE は消した版）、`tableoid`、INSERT / UPDATE の `xmin` / `cmin` は現在の XID / CID、`xmax` / `cmax` は INSERT / UPDATE で 0、DELETE は現在の XID / CID。DELETE の `xmin` / `cmin` は走査が読んだ版の値。FROM / USING の表のシステム列は走査の値。PG との差: UPDATE 後の `xmax` が PG は 0 だが行ロックを取った場合は異なり得る（テストでは使わない）。
+- **M5-RET-Q4 ウィンドウ関数は yuzhu 全体で未実装（パーサの 0A000）のため、`RETURNING sum(a) OVER ()` は PG の 42P20 でなく yuzhu は 0A000。** `tests/slt/m5/returning/expressions.slt` は `onlyif pg` / `onlyif yuzhu` に分けた。
+- **M5-RET-Q5 `tests/slt/m4/dml/returning.slt.pending` を `returning.slt` に改名して有効化し、KD-26 の `0A000` 期待を実結果に直した。** `tests/slt/m5/rr/rr_two_conn.slt` の `UPDATE ... RETURNING id`（0 行）を戻した（M5-RR-Q5 の解消）。`tests/slt/m5/returning/correlated.slt` を足した（相関副問い合わせ、システム列、FROM / USING のシステム列）。
+- **M5-RET-Q6 difffuzz の除外針 `RETURNING` を外し、データ変更 CTE（`WITH u AS (UPDATE` / `WITH d AS (DELETE`。KD-4 で yuzhu は 0A000）だけの針に置き換えた。** dml 領域をシード 1・7 で 2,300 ケース流して差分 0（PG 17 と比較）。
+- **残り:** データ変更 CTE（WITH 内の INSERT / UPDATE / DELETE）は 0A000 のまま。`ON CONFLICT ... RETURNING` は ON CONFLICT 自体が未実装。EXPLAIN で RETURNING の相関副問い合わせの SubPlan は表示しない。

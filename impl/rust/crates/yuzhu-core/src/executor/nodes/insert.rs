@@ -7,8 +7,7 @@
 //! count is `rows_affected`; with it, one row per inserted row.
 
 use crate::error::{Error, Result};
-use crate::executor::dml::{RowBuilder, RowChecker, insert_with_indexes};
-use crate::executor::eval::eval;
+use crate::executor::dml::{RowBuilder, RowChecker, eval_returning, insert_with_indexes};
 use crate::executor::{BoxedExecutor, ExecCtx, Executor};
 use crate::planner::physical::{PhysCheck, PhysExpr};
 use crate::storage::RelHandle;
@@ -78,16 +77,12 @@ impl InsertExec {
         let row = self.builder.build(ctx, input)?;
         self.checker.check(ctx, &row)?;
         let w = ctx.write_ctx()?;
-        insert_with_indexes(ctx, &self.rel, &w, &row)?;
+        let tid = insert_with_indexes(ctx, &self.rel, &w, &row)?;
         self.count += 1;
         let Some(returning) = &self.returning else {
             return Ok(None);
         };
-        returning
-            .iter()
-            .map(|e| eval(e, &row, ctx))
-            .collect::<Result<Row>>()
-            .map(Some)
+        eval_returning(ctx, returning, (&self.rel, &w), (tid, false), (&row, &[])).map(Some)
     }
 }
 

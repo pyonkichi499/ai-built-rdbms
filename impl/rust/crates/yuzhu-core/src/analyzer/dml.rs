@@ -414,9 +414,9 @@ impl Analyzer<'_> {
     }
 }
 
-/// RETURNING を受け付けるか（D3-17）。X3 と 04 が RETURNING に対応したら true にする。`false` の間は、
+/// RETURNING を受け付けるか（D3-17）。M5 で true にした。`false` にすると、
 /// `returning` が空でなければ最初に `0A000 RETURNING is not supported yet`（位置は最初の項目）。
-const RETURNING_ENABLED: bool = false;
+const RETURNING_ENABLED: bool = true;
 
 fn returning_span(items: &[SelectItem]) -> Option<Span> {
     items.first().map(|r| match r {
@@ -560,24 +560,12 @@ impl Analyzer<'_> {
         Ok(BoundReturning { targets, columns })
     }
 
-    /// RETURNING の式の制限: 集約は不可（42803）、副問い合わせと他の表の列は 0A000。
+    /// RETURNING の式の制限: 集約は不可（42803）。
     fn check_returning_expr(e: &BoundExpr) -> Result<()> {
         if e.contains_aggregate() {
             return Err(Error::new(
                 sqlstate::GROUPING_ERROR,
                 "aggregate functions are not allowed in RETURNING",
-            )
-            .with_span(e.span));
-        }
-        if e.contains_sublink() {
-            return Err(
-                Error::not_supported("subquery in RETURNING is not supported yet")
-                    .with_span(e.span),
-            );
-        }
-        if e.columns().iter().any(|v| v.rte.0 != 0 || v.levels_up != 0) {
-            return Err(Error::not_supported(
-                "RETURNING referencing other tables is not supported yet",
             )
             .with_span(e.span));
         }

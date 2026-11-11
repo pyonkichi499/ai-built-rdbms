@@ -1127,21 +1127,32 @@ fn delete_using() {
 }
 
 #[test]
-fn returning_is_disabled_until_enabled() {
+fn returning_can_be_disabled() {
+    use crate::sql::ast::Statement as S;
     let c = cat();
+    let run_off = |sql: &str| {
+        with_returning(&c, sql, |a, st| match st {
+            S::Insert(i) => a.analyze_insert_with(&i, false).map(drop),
+            S::Update(u) => a.analyze_update_with(&u, false).map(drop),
+            S::Delete(d) => a.analyze_delete_with(&d, false).map(drop),
+            _ => panic!(),
+        })
+    };
     for sql in [
         "INSERT INTO r VALUES (1, 2) RETURNING id",
         "UPDATE r SET v = 1 RETURNING v",
         "DELETE FROM r RETURNING *",
     ] {
-        let e = err_full(&c, sql);
+        let e = run_off(sql).unwrap_err();
         assert_eq!(e.sqlstate, sqlstate::FEATURE_NOT_SUPPORTED, "{sql}");
         assert_eq!(e.message, "RETURNING is not supported yet", "{sql}");
         assert!(e.cursor_byte.is_some(), "{sql}");
     }
-    // 無効の間は、対象表のエラーより先に出る
-    let e = err_full(&c, "UPDATE nosuch SET v = 1 RETURNING v");
+    // 無効にすると、対象表のエラーより先に出る
+    let e = run_off("UPDATE nosuch SET v = 1 RETURNING v").unwrap_err();
     assert_eq!(e.sqlstate, sqlstate::FEATURE_NOT_SUPPORTED);
+    // 有効（既定）なら通る
+    run(&c, "UPDATE r SET v = 1 RETURNING v").unwrap();
 }
 
 fn parse_stmt(sql: &str) -> crate::sql::ast::Statement {
@@ -1225,27 +1236,22 @@ fn returning_when_enabled() {
     // 別名で参照
     let u = upd("UPDATE r AS x SET v = 1 RETURNING x.v").unwrap();
     assert_eq!(u.returning.unwrap().columns[0].name, "v");
-    // 他の表を参照すると 0A000
+    // FROM / USING の表の列も参照できる（M5）
     for sql in [
         "UPDATE r SET v = 1 FROM t WHERE t.a = r.id RETURNING t.a",
         "UPDATE r SET v = 1 FROM t WHERE t.a = r.id RETURNING *",
         "DELETE FROM r USING t WHERE t.a = r.id RETURNING t.*",
+        "UPDATE r SET v = 1 FROM t WHERE t.a = r.id RETURNING r.id, r.*",
     ] {
-        let e = match sql.split_whitespace().next() {
-            Some("UPDATE") => upd(sql).unwrap_err(),
-            _ => del(sql).unwrap_err(),
-        };
-        assert_eq!(e.sqlstate, sqlstate::FEATURE_NOT_SUPPORTED, "{sql}");
-        assert_eq!(
-            e.message, "RETURNING referencing other tables is not supported yet",
-            "{sql}"
-        );
+        match sql.split_whitespace().next() {
+            Some("UPDATE") => upd(sql).map(drop),
+            _ => del(sql).map(drop),
+        }
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
-    // 対象表の列だけなら FROM があっても通る
-    upd("UPDATE r SET v = 1 FROM t WHERE t.a = r.id RETURNING r.id, r.*").unwrap();
-    // 副問い合わせは 0A000
-    let e = upd("UPDATE r SET v = 1 RETURNING (SELECT 1)").unwrap_err();
-    assert_eq!(e.sqlstate, sqlstate::FEATURE_NOT_SUPPORTED);
+    // 副問い合わせも通る（相関も可）
+    upd("UPDATE r SET v = 1 RETURNING (SELECT 1)").unwrap();
+    upd("UPDATE r SET v = 1 RETURNING (SELECT count(*) FROM t WHERE t.a = r.id)").unwrap();
     // 解析の順序: RETURNING の列のエラーは SET の列のエラーより先
     let e = upd("UPDATE r SET nosuch = 1 RETURNING qq").unwrap_err();
     assert_eq!(e.message, "column \"qq\" does not exist");

@@ -1,8 +1,7 @@
 //! Executor node: DELETE (`m4/05` §7.7). 入力の行は対象表のユーザー列（`n_user_cols` 個）++ ctid。
 
 use crate::error::{Error, Result};
-use crate::executor::dml::{already_modified, delete_row, tid_at};
-use crate::executor::eval::eval;
+use crate::executor::dml::{already_modified, delete_row, eval_returning, tid_at};
 use crate::executor::eval::eval_pred;
 use crate::executor::nodes::lock_rows::{replace_target, serialize_failure};
 use crate::executor::{BoxedExecutor, ExecCtx, Executor};
@@ -154,11 +153,15 @@ impl DeleteExec {
         let Some(returning) = &self.returning else {
             return Ok(None);
         };
-        returning
-            .iter()
-            .map(|e| eval(e, &old, ctx))
-            .collect::<Result<Row>>()
-            .map(Some)
+        let tail = input.get(self.n_user_cols + 1..).unwrap_or(&[]);
+        eval_returning(
+            ctx,
+            returning,
+            (&self.rel, &w),
+            (cur_tid, true),
+            (&old, tail),
+        )
+        .map(Some)
     }
 }
 

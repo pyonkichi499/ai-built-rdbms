@@ -15,8 +15,8 @@ use super::explain_tree::{
 };
 use super::index_select::{IndexPick, OrderKey, QualKind, ScanRequest, choose_scan};
 use super::logical::{
-    ColumnArena, JoinKind, LAggCall, LExpr, LRecheck, LRowMark, LogicalPlan, LogicalQuery,
-    LogicalSubquery,
+    ColumnArena, JoinKind, LAggCall, LExpr, LRecheck, LReturning, LRowMark, LogicalPlan,
+    LogicalQuery, LogicalSubquery,
 };
 use super::physical::{
     IndexScanKey, IndexScanKeys, PhysAgg, PhysCheck, PhysExpr, PhysicalPlan, PhysicalQuery,
@@ -677,6 +677,7 @@ impl<'a> Physicalizer<'a> {
                 let child = child?;
                 let child = self.ensure_layout(child, input_cols)?;
                 self.dml_note(DmlKind::Insert, &table.schema, &table.name, None)?;
+                let returning = self.lower_returning(returning.as_ref(), &[], params)?;
                 Ok(Phys {
                     plan: PhysicalPlan::Insert {
                         rel: rel.clone(),
@@ -686,7 +687,7 @@ impl<'a> Physicalizer<'a> {
                         checks: sorted_checks(checks),
                         not_null: not_null.clone(),
                         table_name: table.name.clone(),
-                        returning: returning.clone(),
+                        returning,
                     },
                     layout: Vec::new(),
                 })
@@ -711,6 +712,8 @@ impl<'a> Physicalizer<'a> {
                     want.extend(r.extra_cols.iter().copied());
                 }
                 let child = self.ensure_layout(child, &want)?;
+                let extras = recheck.as_ref().map_or(&[][..], |r| &r.extra_cols[..]);
+                let ret_phys = self.lower_returning(returning.as_ref(), extras, params)?;
                 let recheck = self.lower_recheck(recheck.as_ref(), &child.layout, params)?;
                 let n = old_cols.len();
                 // RETURNING のない UPDATE の入力は、新しい値と `ctid` だけを出す（PostgreSQL の `Output: (b + 1), ctid`）。
@@ -738,7 +741,7 @@ impl<'a> Physicalizer<'a> {
                         checks: sorted_checks(checks),
                         not_null: not_null.clone(),
                         table_name: table.name.clone(),
-                        returning: returning.clone(),
+                        returning: ret_phys,
                         recheck,
                     },
                     layout: Vec::new(),
@@ -760,6 +763,8 @@ impl<'a> Physicalizer<'a> {
                     want.extend(r.extra_cols.iter().copied());
                 }
                 let child = self.ensure_layout(child, &want)?;
+                let extras = recheck.as_ref().map_or(&[][..], |r| &r.extra_cols[..]);
+                let ret_phys = self.lower_returning(returning.as_ref(), extras, params)?;
                 let recheck = self.lower_recheck(recheck.as_ref(), &child.layout, params)?;
                 // RETURNING のない DELETE の入力は `ctid` だけを出す（PostgreSQL の `Output: ctid`）。
                 let only_ctid = returning.is_none().then(|| vec![*ctid]);
@@ -774,13 +779,36 @@ impl<'a> Physicalizer<'a> {
                         rel: rel.clone(),
                         input: Box::new(child.plan),
                         n_user_cols: old_cols.len(),
-                        returning: returning.clone(),
+                        returning: ret_phys,
                         recheck,
                     },
                     layout: Vec::new(),
                 })
             }
         }
+    }
+
+    /// RETURNING の式を評価行（`row_cols` ++ `extras`。実行器の `eval_returning` が組み立てる）の位置に降ろす。
+    /// `SubPlan` は EXPLAIN に出さない。
+    fn lower_returning(
+        &mut self,
+        r: Option<&LReturning>,
+        extras: &[ColId],
+        params: &ParamMap,
+    ) -> Result<Option<Vec<PhysExpr>>> {
+        let Some(r) = r else {
+            return Ok(None);
+        };
+        let mut layout = r.row_cols.clone();
+        layout.extend_from_slice(extras);
+        let saved = std::mem::take(&mut self.pending);
+        let out = r
+            .exprs
+            .iter()
+            .map(|e| self.lower(e, &layout, params))
+            .collect::<Result<Vec<_>>>();
+        self.pending = saved;
+        out.map(Some)
     }
 
     /// `Update` / `Delete` の再評価の式を入力の行の位置に降ろす。SubPlan は EXPLAIN に出さない。

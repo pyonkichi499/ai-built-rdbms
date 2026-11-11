@@ -1,7 +1,6 @@
 # RETURNING（INSERT / UPDATE / DELETE）。対象表の列・式・別名・システム列・集約のエラー・他の表の列（KD-26）
 #
-# 注意: yuzhu の RETURNING_ENABLED が true になってから有効にする（任意項目。03 D3-17）。
-#       それまでは returning.slt.pending という名前で置き、有効にするときに returning.slt へ改名する。
+# 注意: 当初は RETURNING_ENABLED が true になってから有効にする予定だった（M5 で解禁し、FROM / USING の列と副問い合わせも対応）。
 
 statement ok
 CREATE TABLE dm_rt (id int PRIMARY KEY, a int, b text DEFAULT 'dflt')
@@ -140,30 +139,17 @@ SELECT count(*) FROM dm_rt WHERE id = 9
 0
 
 # 他の表の列（UPDATE ... FROM / DELETE ... USING）
-# KNOWN-DIFF: KD-26 FROM / USING の列を RETURNING に使うと yuzhu で 0A000（PostgreSQL は成功する）
-skipif yuzhu
 query ITT rowsort
 UPDATE dm_rt SET b = dm_rt2.w FROM dm_rt2 WHERE dm_rt.id = dm_rt2.id RETURNING dm_rt.id, dm_rt2.w, dm_rt.b
 ----
 1 w1 w1
 2 w2 w2
 
-# KNOWN-DIFF: KD-26 FROM / USING の列を RETURNING に使うと yuzhu で 0A000
-onlyif yuzhu
-statement error (0A000)
-UPDATE dm_rt SET b = dm_rt2.w FROM dm_rt2 WHERE dm_rt.id = dm_rt2.id RETURNING dm_rt.id, dm_rt2.w, dm_rt.b
-
-# KNOWN-DIFF: KD-26 UPDATE ... FROM の RETURNING * は他の表の列を含むので yuzhu で 0A000
-skipif yuzhu
+# RETURNING * は対象表の列に続いて FROM の表の列
 query IITTIT
 UPDATE dm_rt SET a = 5 FROM dm_rt2 WHERE dm_rt.id = dm_rt2.id AND dm_rt2.id = 2 RETURNING *
 ----
 2 5 w2 2 w2
-
-# KNOWN-DIFF: KD-26 UPDATE ... FROM の RETURNING * は他の表の列を含むので yuzhu で 0A000
-onlyif yuzhu
-statement error (0A000)
-UPDATE dm_rt SET a = 5 FROM dm_rt2 WHERE dm_rt.id = dm_rt2.id AND dm_rt2.id = 2 RETURNING *
 
 # 他の表に触れない RETURNING は FROM があっても通る
 query I
@@ -171,30 +157,16 @@ UPDATE dm_rt SET a = 6 FROM dm_rt2 WHERE dm_rt.id = dm_rt2.id AND dm_rt2.id = 2 
 ----
 6
 
-# KNOWN-DIFF: KD-26 DELETE ... USING で USING の列を RETURNING に使うと yuzhu で 0A000
-skipif yuzhu
 query IT
 DELETE FROM dm_rt USING dm_rt2 WHERE dm_rt.id = dm_rt2.id AND dm_rt2.id = 2 RETURNING dm_rt.id, dm_rt2.w
 ----
 2 w2
 
-# KNOWN-DIFF: KD-26 DELETE ... USING で USING の列を RETURNING に使うと yuzhu で 0A000
-onlyif yuzhu
-statement error (0A000)
-DELETE FROM dm_rt USING dm_rt2 WHERE dm_rt.id = dm_rt2.id AND dm_rt2.id = 2 RETURNING dm_rt.id, dm_rt2.w
-
-# RETURNING の副問い合わせ（yuzhu は 0A000: 03 5.10.2）
-# KNOWN-DIFF: KD-26 RETURNING の副問い合わせは yuzhu で 0A000（PostgreSQL は成功する）
-skipif yuzhu
+# RETURNING の副問い合わせ
 query IT
 INSERT INTO dm_rt (id) VALUES (10) RETURNING id, (SELECT max(w) FROM dm_rt2)
 ----
 10 w2
-
-# KNOWN-DIFF: KD-26 RETURNING の副問い合わせは yuzhu で 0A000
-onlyif yuzhu
-statement error (0A000)
-INSERT INTO dm_rt (id) VALUES (10) RETURNING id, (SELECT max(w) FROM dm_rt2)
 
 statement ok
 DROP TABLE dm_rt, dm_rt2

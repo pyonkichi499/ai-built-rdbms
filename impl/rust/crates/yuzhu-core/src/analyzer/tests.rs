@@ -614,7 +614,7 @@ fn insert_targets() {
     assert_eq!(err(&c, "INSERT INTO d (id, nosuch) VALUES (8, 9)"), "42703");
     assert_eq!(err(&c, "INSERT INTO nosuch VALUES (1)"), "42P01");
     assert_eq!(err(&c, "INSERT INTO d VALUES (DEFAULT + 1)"), "42601");
-    assert_eq!(err(&c, "INSERT INTO d VALUES (1) RETURNING id"), "0A000");
+    run(&c, "INSERT INTO d VALUES (1) RETURNING id").unwrap();
 }
 
 #[test]
@@ -957,7 +957,7 @@ fn update_errors() {
     assert_eq!(err(&c, "UPDATE t SET a = 'abc'"), "22P02");
     assert_eq!(err(&c, "UPDATE t SET a = 1 WHERE b"), "42804");
     assert_eq!(err(&c, "UPDATE nope SET a = 1"), "42P01");
-    assert_eq!(err(&c, "UPDATE t SET a = 2 RETURNING a"), "0A000");
+    run(&c, "UPDATE t SET a = 2 RETURNING a").unwrap();
     run(&c, "UPDATE t SET a = 1 FROM t AS u").unwrap();
     assert_eq!(err(&c, "UPDATE t SET a = 1 FROM t"), "42712");
     assert_eq!(err(&c, "UPDATE x.t SET a = 1"), "42P01");
@@ -980,7 +980,7 @@ fn delete_basic_and_errors() {
     assert_eq!(err(&c, "DELETE FROM t WHERE a"), "42804");
     assert_eq!(err(&c, "DELETE FROM t WHERE zzz = 1"), "42703");
     assert_eq!(err(&c, "DELETE FROM nope"), "42P01");
-    assert_eq!(err(&c, "DELETE FROM t RETURNING a"), "0A000");
+    run(&c, "DELETE FROM t RETURNING a").unwrap();
     run(&c, "DELETE FROM t USING t AS u").unwrap();
     assert_eq!(err(&c, "DELETE FROM t USING t"), "42712");
     assert_eq!(err(&c, "DELETE FROM t AS x WHERE t.a = 1"), "42P01");

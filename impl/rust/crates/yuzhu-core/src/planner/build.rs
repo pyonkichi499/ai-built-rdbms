@@ -14,10 +14,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::logical::{
-    ColumnArena, ColumnInfo, JoinKind, LAggCall, LExpr, LRecheck, LRowMark, LSortKey, LogicalCte,
-    LogicalPlan, LogicalQuery, LogicalSubquery,
+    ColumnArena, ColumnInfo, JoinKind, LAggCall, LExpr, LRecheck, LReturning, LRowMark, LSortKey,
+    LogicalCte, LogicalPlan, LogicalQuery, LogicalSubquery,
 };
-use super::physical::{PhysCheck, PhysExpr};
+use super::physical::{PhysCheck, RETURNING_SYS_COLS};
 use super::util::{self, ColSet, Volatility};
 use super::{MAX_PLAN_DEPTH, PlanEnv};
 use crate::analyzer::bound::{
@@ -1355,7 +1355,13 @@ impl Builder {
                 )
             }
         };
-        let (returning, columns) = lower_returning(i.returning.as_ref())?;
+        let (returning, columns) = self.lower_returning(
+            i.returning.as_ref(),
+            &i.table,
+            &mut Vec::new(),
+            false,
+            false,
+        )?;
         Ok(Built {
             plan: LogicalPlan::Insert {
                 table: Arc::clone(&i.table),
@@ -1390,6 +1396,7 @@ impl Builder {
                 }
             }
             visit_dml_from(&u.rtable, &u.from, &mut visit);
+            collect_returning_system(u.returning.as_ref(), false, &mut sys);
         }
         let dml = self.build_dml_scan(&u.rtable, &u.from, u.filter.as_ref(), sys)?;
         let table = dml.table;
@@ -1404,12 +1411,18 @@ impl Builder {
                     &dml.old_cols,
                     dml.ctid,
                 )?;
-                self.append_extra_cols(&mut project, &recheck);
-                Ok((project, new_values, Some(recheck)))
+                let mut extras = recheck.extra_cols.clone();
+                let ret =
+                    self.lower_returning(u.returning.as_ref(), &table, &mut extras, true, false)?;
+                let mut recheck = Some(recheck);
+                Self::merge_returning_extras(&mut recheck, extras);
+                if let Some(r) = &recheck {
+                    self.append_extra_cols(&mut project, r);
+                }
+                Ok((project, new_values, recheck, ret))
             });
         self.scopes.pop();
-        let (project, new_values, recheck) = r?;
-        let (returning, columns) = lower_returning(u.returning.as_ref())?;
+        let (project, new_values, recheck, (returning, columns)) = r?;
         Ok(Built {
             plan: LogicalPlan::Update {
                 rel: RelHandle::from_table(&table),
@@ -1564,6 +1577,7 @@ impl Builder {
                 visit_dml_expr(f, 0, &mut visit);
             }
             visit_dml_from(&d.rtable, &d.from, &mut visit);
+            collect_returning_system(d.returning.as_ref(), true, &mut sys);
         }
         let dml = self.build_dml_scan(&d.rtable, &d.from, d.filter.as_ref(), sys)?;
         let recheck = if d.filter.is_some() || !d.from.is_empty() {
@@ -1576,7 +1590,15 @@ impl Builder {
         } else {
             None
         };
+        let mut extras = recheck
+            .as_ref()
+            .map(|r| r.extra_cols.clone())
+            .unwrap_or_default();
+        let ret = self.lower_returning(d.returning.as_ref(), &dml.table, &mut extras, true, true);
         self.scopes.pop();
+        let (returning, columns) = ret?;
+        let mut recheck = recheck;
+        Self::merge_returning_extras(&mut recheck, extras);
         let mut project: Vec<(ColId, LExpr)> = dml
             .old_cols
             .iter()
@@ -1586,7 +1608,6 @@ impl Builder {
         if let Some(r) = &recheck {
             self.append_extra_cols(&mut project, r);
         }
-        let (returning, columns) = lower_returning(d.returning.as_ref())?;
         let table = dml.table;
         Ok(Built {
             plan: LogicalPlan::Delete {
@@ -1896,6 +1917,26 @@ fn collect_system(node: &BoundExpr, depth: u16, out: &mut Vec<SysRef>) {
     }
 }
 
+/// RETURNING が走査から取るシステム列（FROM / USING の表のもの、DELETE なら対象表の `xmin` / `cmin`）を足す。
+/// 対象表のそれ以外のシステム列は実行器が作る。
+fn collect_returning_system(r: Option<&BoundReturning>, is_delete: bool, out: &mut Vec<SysRef>) {
+    for t in r.iter().flat_map(|r| &r.targets) {
+        t.walk(&mut |n| {
+            if let ExprKind::Column(v) = &n.kind
+                && (v.rte.0 != 0
+                    || (is_delete
+                        && matches!(
+                            v.system_column(),
+                            Some(SystemColumn::Xmin | SystemColumn::Cmin)
+                        )))
+            {
+                collect_system(n, 0, out);
+            }
+            true
+        });
+    }
+}
+
 fn lower_checks(checks: &[BoundCheck]) -> Result<Vec<PhysCheck>> {
     checks
         .iter()
@@ -1908,20 +1949,93 @@ fn lower_checks(checks: &[BoundCheck]) -> Result<Vec<PhysCheck>> {
         .collect()
 }
 
-fn lower_returning(
-    r: Option<&BoundReturning>,
-) -> Result<(Option<Vec<PhysExpr>>, Vec<OutputColumn>)> {
-    match r {
-        None => Ok((None, Vec::new())),
-        Some(r) => Ok((
-            Some(
-                r.targets
-                    .iter()
-                    .map(lower_single_rel)
-                    .collect::<Result<_>>()?,
-            ),
-            r.columns.clone(),
-        )),
+impl Builder {
+    /// `RETURNING`（`LReturning`）に下ろす。`row_cols`（書いた行の列）を新しく作り、対象表（`rte = 0`）の
+    /// 列とシステム列をそれに向けたスコープで式を下ろす（相関副問い合わせも新しい値を見る）。対象表以外の列
+    /// （UPDATE ... FROM / DELETE ... USING、DELETE の `xmin` / `cmin`）は走査の列のままで、`extras`
+    /// （`recheck.extra_cols`）に足す。`has_scope` は UPDATE / DELETE の走査のスコープが積んであること。
+    fn lower_returning(
+        &mut self,
+        r: Option<&BoundReturning>,
+        table: &TableDef,
+        extras: &mut Vec<ColId>,
+        has_scope: bool,
+        is_delete: bool,
+    ) -> Result<(Option<LReturning>, Vec<OutputColumn>)> {
+        let Some(r) = r else {
+            return Ok((None, Vec::new()));
+        };
+        let n = table.columns.len();
+        let mut row_cols = Vec::with_capacity(n + RETURNING_SYS_COLS);
+        for c in &table.columns {
+            row_cols.push(self.new_col(&c.name, None, c.ty, None)?);
+        }
+        let sys = [
+            ("ctid", oid::TID),
+            ("xmin", oid::XID),
+            ("cmin", oid::CID),
+            ("xmax", oid::XID),
+            ("cmax", oid::CID),
+            ("tableoid", oid::OID),
+        ];
+        for (name, o) in sys {
+            row_cols.push(self.new_col(name, None, SqlType::of(o), None)?);
+        }
+        let mut scope = if has_scope {
+            self.scopes.pop().unwrap_or_default()
+        } else {
+            SelectScope::default()
+        };
+        let saved_scope = (scope.rte_cols.first().cloned(), scope.sys_cols.clone());
+        if scope.rte_cols.is_empty() {
+            scope.rte_cols.push(Vec::new());
+        }
+        scope.rte_cols[0] = row_cols[..n].iter().map(|c| self.col_expr(*c)).collect();
+        for (i, col) in (0u16..).zip(&row_cols[n..]) {
+            let Some(sc) = system_col_from_index(i) else {
+                continue;
+            };
+            let key = (RteId(0), SYSTEM_COL_BASE + i);
+            let scanned = is_delete && matches!(sc, SystemColumn::Xmin | SystemColumn::Cmin);
+            if !(scanned && saved_scope.1.contains_key(&key)) {
+                scope.sys_cols.insert(key, *col);
+            }
+        }
+        self.scopes.push(scope);
+        let lowered: Result<Vec<LExpr>> = r.targets.iter().map(|t| self.lower(t)).collect();
+        let restored = self.scopes.pop();
+        if has_scope && let Some(mut s) = restored {
+            if let Some(first) = saved_scope.0 {
+                s.rte_cols[0] = first;
+            }
+            s.sys_cols = saved_scope.1;
+            self.scopes.push(s);
+        }
+        let exprs = lowered?;
+        let mut free = std::collections::BTreeSet::new();
+        for e in &exprs {
+            e.free_cols(&mut free);
+        }
+        for c in free {
+            if !row_cols.contains(&c) && !extras.contains(&c) {
+                extras.push(c);
+            }
+        }
+        Ok((Some(LReturning { exprs, row_cols }), r.columns.clone()))
+    }
+
+    /// RETURNING が使う走査の列を `recheck` の隠し列に足す。`recheck` が無ければ（条件のない DELETE）作る。
+    fn merge_returning_extras(recheck: &mut Option<LRecheck>, extras: Vec<ColId>) {
+        if extras.is_empty() {
+            return;
+        }
+        recheck
+            .get_or_insert_with(|| LRecheck {
+                qual: None,
+                new_values: Vec::new(),
+                extra_cols: Vec::new(),
+            })
+            .extra_cols = extras;
     }
 }
 
