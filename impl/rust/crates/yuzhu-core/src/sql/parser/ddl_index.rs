@@ -253,10 +253,14 @@ impl Parser<'_> {
                 if is_constraint {
                     AlterTableAction::AddConstraint(self.parse_table_constraint()?)
                 } else {
-                    self.skip_to_statement_end()?;
-                    AlterTableAction::Other {
-                        what: "ADD COLUMN".to_string(),
-                        span: self.span_from(action_start),
+                    if kw2 == "column" {
+                        self.advance();
+                    }
+                    let if_not_exists = self.eat_if_not_exists();
+                    let column = self.parse_column_definition()?;
+                    AlterTableAction::AddColumn {
+                        if_not_exists,
+                        column,
                     }
                 }
             }
@@ -264,6 +268,18 @@ impl Parser<'_> {
                 self.advance();
                 self.expect_kw("to")?;
                 AlterTableAction::OwnerTo(self.parse_role_spec()?)
+            }
+            "drop" if self.nth_is_kw(1, "constraint") => {
+                self.advance();
+                self.advance();
+                let if_exists = self.eat_if_exists();
+                let name = self.parse_col_id()?;
+                let cascade = self.parse_drop_behavior() == Some(DropBehavior::Cascade);
+                AlterTableAction::DropConstraint {
+                    name,
+                    if_exists,
+                    cascade,
+                }
             }
             k if ALTER_TABLE_OTHER.contains(&k) => {
                 self.advance();

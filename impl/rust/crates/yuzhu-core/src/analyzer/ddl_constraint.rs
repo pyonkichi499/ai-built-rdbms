@@ -317,11 +317,15 @@ pub(super) fn placeholder_add_constraint(c: &TableConstraint) -> Result<BoundInd
         TableConstraintKind::Check(_) => {
             return Err(super::not_supported("ALTER TABLE ... ADD CHECK", c.span));
         }
-        TableConstraintKind::ForeignKey { .. } => {
-            return Err(super::not_supported(
-                "ALTER TABLE ... ADD FOREIGN KEY",
-                c.span,
-            ));
+        // 表が無いので実行されない。列の解決もしない（実行時に NOTICE だけ）。
+        TableConstraintKind::ForeignKey(_) => {
+            return Ok(BoundIndexConstraint {
+                name: None,
+                kind: IndexConstraintKind::Unique,
+                columns: Vec::new(),
+                options: Vec::new(),
+                span: c.span,
+            });
         }
     };
     reject_unsupported(&kc.params, c.deferrable, c.span, true)?;

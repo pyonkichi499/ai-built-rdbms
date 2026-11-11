@@ -159,3 +159,12 @@ pgbench / psql / COPY のクライアント互換。設計は `spec/design/m4/`�
 - `RETURNING_ENABLED` を true にした。INSERT / UPDATE / DELETE の RETURNING が Simple / Extended の両方で動く。FROM / USING の列、相関副問い合わせ、システム列（`ctid` `xmin` `tableoid` ほか）も対応（M5-RET-Q1〜Q3）。
 - `tests/slt/m4/dml/returning.slt` を有効化、`m5/returning/correlated.slt` を追加、`m5/rr/rr_two_conn.slt` の `RETURNING id` を戻した。difffuzz の除外針 `RETURNING` はデータ変更 CTE だけの針に置き換えた。
 - 未対応: データ変更 CTE（WITH 内の DML）、ウィンドウ関数（PG の 42P20 でなく 0A000）。
+## M5: ロック待ち・外部キー（2026-11-11 JST）
+
+- 失敗した文は、エラーを送ってからトランザクションを中断してロックを手放す（PG と同じ。`5d53170` を戻した）。`deadlock-*` の被害者の ROLLBACK を待たずに相手が進む。
+- 一意検査の待ち（`RuntimeInfo::wait_for_xact`）を結線。`unique-wait` `index-unique-wait` が通る。
+- `FOR UPDATE` などを副問い合わせ（FROM・CTE・SubLink）の中と、副問い合わせへの押し下げに対応（`rowlock/for_update_errors` `for_update_limit_order`）。`for_key_share` は KD-1 の差を `onlyif yuzhu` で分けた。
+- `ALTER TABLE ... ADD COLUMN`（NULL 可・既定値なし）。`lock-table-queue` が通る。
+- 外部キー: CREATE TABLE（列・表制約）、`ALTER TABLE ADD FOREIGN KEY`（既存の行の検査）、`DROP CONSTRAINT`、RI エンジン（`executor/ri/check.rs` `action.rs`、`finish_statement`）を結線。`slt/m5/fk` は 19 件中 16 件が通る（残り 3 件は複数アクションの ALTER とデータ変更 CTE）。`fk-parent-delete-race` が通る。
+- `pg_locks` / `pg_blocking_pids` が自分のロック表を見る（`SessionRuntime::lock_status` / `blocking_pids`）。
+- 詳細と判断は QUESTIONS.md の「M5: ロック待ち・サブクエリ内 FOR UPDATE・ADD COLUMN・外部キー」。

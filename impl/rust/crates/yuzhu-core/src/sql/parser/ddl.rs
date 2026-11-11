@@ -188,6 +188,11 @@ impl Parser<'_> {
         if self.is_kw("like") {
             return Err(self.not_supported("CREATE TABLE ... LIKE"));
         }
+        Ok(TableElement::Column(self.parse_column_definition()?))
+    }
+
+    /// `name type [column constraints]`（`CREATE TABLE` の列と `ALTER TABLE ... ADD COLUMN`）。
+    pub(super) fn parse_column_definition(&mut self) -> Result<ColumnDefinition> {
         let start = self.start();
         let name = self.parse_col_id()?;
         let type_name = self.parse_type_name(false)?;
@@ -197,12 +202,12 @@ impl Parser<'_> {
                 spec.columns = vec![name.clone()];
             }
         }
-        Ok(TableElement::Column(ColumnDefinition {
+        Ok(ColumnDefinition {
             name,
             type_name,
             constraints,
             span: self.span_from(start),
-        }))
+        })
     }
 
     /// The verbatim source text of the tokens consumed since `start`.

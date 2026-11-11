@@ -7,10 +7,12 @@ use super::index::{
     build_from_heap, default_key_parts, new_index_columns, system_catalog_error, table_owner,
 };
 use super::{DdlCtx, RelOptTarget, validate_reloptions};
-use crate::analyzer::ddl_ext::foreign_key::{BoundFkParent, BoundForeignKey};
+use crate::analyzer::ddl_ext::foreign_key::{
+    BoundAddForeignKey, BoundDropConstraint, BoundFkParent, BoundForeignKey,
+};
 use crate::analyzer::query::{
-    AlterTarget, BoundAlterTableAddCheck, BoundAlterTableAddConstraint, BoundAlterTableOwner,
-    IndexConstraintKind, OwnerSpec,
+    AlterTarget, BoundAlterTableAddCheck, BoundAlterTableAddColumn, BoundAlterTableAddConstraint,
+    BoundAlterTableOwner, IndexConstraintKind, OwnerSpec,
 };
 use crate::catalog::fk::ForeignKeyDef;
 use crate::catalog::naming::{choose_index_column_names, choose_index_name};
@@ -269,6 +271,40 @@ pub fn add_check(ctx: &mut DdlCtx<'_>, b: &BoundAlterTableAddCheck) -> Result<St
     Ok("ALTER TABLE".into())
 }
 
+/// `ALTER TABLE ... ADD COLUMN`（NULL 可・既定値なしの列）。既存の行は短いまま残り、読むときに NULL で補う。
+pub fn add_column(ctx: &mut DdlCtx<'_>, b: &BoundAlterTableAddColumn) -> Result<String> {
+    let t = match &b.target {
+        AlterTarget::Missing(name) => {
+            missing_table_notice(ctx, name);
+            return Ok("ALTER TABLE".into());
+        }
+        AlterTarget::Found(t) => t,
+    };
+    if t.is_system_catalog() {
+        return Err(system_catalog_error(&t.name));
+    }
+    if let Some(name) = &b.skipped {
+        ctx.notice(
+            Severity::Notice,
+            sqlstate::DUPLICATE_COLUMN,
+            format!(
+                "column \"{name}\" of relation \"{}\" already exists, skipping",
+                t.name
+            ),
+            None,
+        );
+        return Ok("ALTER TABLE".into());
+    }
+    let column = b
+        .column
+        .as_ref()
+        .ok_or_else(|| Error::internal("ADD COLUMN without a column"))?;
+    let w = ctx.write_ctx()?;
+    ctx.db.catalog.add_column(&w, ctx.snapshot, t, column)?;
+    ctx.mark_catalog_dirty();
+    Ok("ALTER TABLE".into())
+}
+
 pub fn alter_owner(ctx: &mut DdlCtx<'_>, b: &BoundAlterTableOwner) -> Result<String> {
     // 0.
     let t = match &b.target {
@@ -372,11 +408,6 @@ pub fn create_foreign_key(
     resolved_parent: ResolvedParent<'_>,
     check_existing: bool,
 ) -> Result<ForeignKeyDef> {
-    if check_existing {
-        return Err(Error::not_supported(
-            "checking existing rows when adding a foreign key is not supported yet",
-        ));
-    }
     if fk.child_cols.is_empty() || fk.child_cols.len() != fk.parent_cols.len() {
         return Err(Error::new(
             sqlstate::INVALID_FOREIGN_KEY,
@@ -421,7 +452,205 @@ pub fn create_foreign_key(
         .catalog
         .insert_foreign_key(&w, ctx.snapshot, &def, child.namespace)?;
     ctx.mark_catalog_dirty();
+    if check_existing {
+        let parent = match resolved_parent {
+            ResolvedParent::Existing(p) => p,
+            ResolvedParent::SelfTable => child,
+        };
+        initial_check(ctx, &def, child, parent)?;
+    }
     Ok(def)
+}
+
+/// 既存の行をすべて検査する（`ALTER TABLE ... ADD FOREIGN KEY`。§6.6）。子と親は `ShareRowExclusive` で守られて
+/// いるので、書き込む相手はいない。最初に見つかった違反の行を報告する。行ロックは取らない。
+fn initial_check(
+    ctx: &mut DdlCtx<'_>,
+    fk: &ForeignKeyDef,
+    child: &TableDef,
+    parent: &TableDef,
+) -> Result<()> {
+    use crate::executor::ri::check::{child_violation, match_full_violation};
+    use crate::executor::ri::keys::{
+        NullClass, child_key_to_parent, classify_pair, extract_key, null_class, permute_key,
+    };
+    use crate::executor::ri::rel::index_perm;
+    use crate::storage::{ResolvedScanKeys, ScanDirection};
+    use crate::types::cmp_datum;
+    use std::cmp::Ordering;
+
+    let col_ty = |t: &TableDef, attnum: i16| {
+        t.columns
+            .iter()
+            .find(|c| c.attnum == attnum)
+            .map(|c| c.ty)
+            .ok_or_else(|| Error::internal("foreign key column does not exist"))
+    };
+    let mut cmps = Vec::with_capacity(fk.child_cols.len());
+    for (c, p) in fk.child_cols.iter().zip(&fk.parent_cols) {
+        cmps.push(
+            classify_pair(col_ty(child, *c)?, col_ty(parent, *p)?)
+                .ok_or_else(|| Error::internal("foreign key columns have incompatible types"))?,
+        );
+    }
+    let child_rel = RelHandle::from_table(child);
+    let parent_rel = RelHandle::from_table(parent);
+    let index = parent_rel
+        .indexes
+        .iter()
+        .find(|i| i.oid == fk.parent_index)
+        .cloned()
+        .ok_or_else(|| Error::internal("the unique index of a foreign key does not exist"))?;
+    let attnums: Vec<i16> = index.columns.iter().map(|c| c.attnum).collect();
+    let perm = index_perm(&attnums, &fk.parent_cols)
+        .ok_or_else(|| Error::internal("the unique index does not match the foreign key"))?;
+    let mut verified: std::collections::HashSet<crate::types::hash::HashKey> =
+        std::collections::HashSet::new();
+    let mut scan = ctx.heap().begin_scan(&child_rel, ctx.snapshot)?;
+    while let Some(t) = ctx.heap().scan_next(&mut scan)? {
+        ctx.check_interrupts()?;
+        let key = extract_key(&t.row, &fk.child_cols);
+        match (fk.match_type, null_class(&key)) {
+            (_, NullClass::AllNull) | (crate::catalog::fk::FkMatch::Simple, NullClass::Mixed) => {
+                continue;
+            }
+            (crate::catalog::fk::FkMatch::Full, NullClass::Mixed) => {
+                return Err(match_full_violation(fk, child));
+            }
+            (_, NullClass::NoneNull) => {}
+        }
+        let hk = crate::types::hash::HashKey(key.clone());
+        if verified.contains(&hk) {
+            continue;
+        }
+        let converted = child_key_to_parent(&key, &cmps, ctx.type_env)?;
+        let probe = permute_key(&converted, &perm);
+        let keys = ResolvedScanKeys {
+            eq: probe.iter().cloned().map(Some).collect(),
+            ..ResolvedScanKeys::default()
+        };
+        let mut iscan = ctx
+            .index_store()
+            .begin_scan(&index, &keys, ScanDirection::Forward)?;
+        let mut found = false;
+        while let Some(tid) = ctx.index_store().scan_next(&mut iscan)? {
+            if let Some(p) = ctx.heap().fetch(&parent_rel, ctx.snapshot, tid)? {
+                let pk = extract_key(&p.row, &fk.parent_cols);
+                if pk.len() == converted.len()
+                    && pk
+                        .iter()
+                        .zip(&converted)
+                        .all(|(a, b)| cmp_datum(a, b) == Ordering::Equal)
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return Err(child_violation(fk, child, parent, &key, ctx.type_env));
+        }
+        verified.insert(hk);
+    }
+    Ok(())
+}
+
+/// `ALTER TABLE ... ADD FOREIGN KEY`。
+pub fn add_foreign_key(ctx: &mut DdlCtx<'_>, b: &BoundAddForeignKey) -> Result<String> {
+    let child = ctx
+        .catalog
+        .table_by_oid(b.child_oid)?
+        .ok_or_else(|| Error::internal("the table of ADD FOREIGN KEY does not exist"))?;
+    if child.is_system_catalog() {
+        return Err(system_catalog_error(&child.name));
+    }
+    let BoundFkParent::Existing { oid, .. } = &b.fk.parent else {
+        return Err(Error::internal("ADD FOREIGN KEY with a new parent table"));
+    };
+    let parent = ctx
+        .catalog
+        .table_by_oid(*oid)?
+        .ok_or_else(|| Error::internal("the referenced table does not exist"))?;
+    create_foreign_key(ctx, &child, &b.fk, ResolvedParent::Existing(&parent), true)?;
+    Ok("ALTER TABLE".into())
+}
+
+/// `ALTER TABLE ... DROP CONSTRAINT`（FK だけ。FK-D16）。PRIMARY KEY / UNIQUE は FK が依存していれば
+/// 2BP01、そうでなければ 0A000。
+pub fn drop_constraint(ctx: &mut DdlCtx<'_>, b: &BoundDropConstraint) -> Result<String> {
+    if b.missing {
+        missing_table_notice(ctx, &b.table);
+        return Ok("ALTER TABLE".into());
+    }
+    let t = ctx
+        .catalog
+        .table_by_oid(b.table_oid)?
+        .ok_or_else(|| Error::internal("the table of DROP CONSTRAINT does not exist"))?;
+    if t.is_system_catalog() {
+        return Err(system_catalog_error(&t.name));
+    }
+    if let Some(fk) = t.foreign_keys.iter().find(|f| f.name == b.name) {
+        let fk = Arc::clone(fk);
+        drop_foreign_key(ctx, &fk)?;
+        return Ok("ALTER TABLE".into());
+    }
+    let unsupported =
+        || Error::not_supported("DROP CONSTRAINT is supported only for foreign key constraints");
+    if let Some(ix) = t
+        .indexes
+        .iter()
+        .find(|i| i.constraint.as_ref().is_some_and(|c| c.name == b.name))
+    {
+        let deps = fks_depending_on_index(ctx, ix.oid)?;
+        if !deps.is_empty() {
+            let mut lines = Vec::new();
+            for fk in &deps {
+                let child_name = ctx
+                    .catalog
+                    .table_by_oid(fk.child)?
+                    .map_or_else(|| fk.child.to_string(), |c| c.name.clone());
+                lines.push(format!(
+                    "{} depends on index {}",
+                    describe_dependent(fk, &child_name),
+                    ix.name
+                ));
+            }
+            if !b.cascade {
+                return Err(Error::new(
+                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                    format!(
+                        "cannot drop constraint {} on table {} because other objects depend on it",
+                        b.name, t.name
+                    ),
+                )
+                .with_detail(lines.join("\n"))
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+            }
+        }
+        return Err(unsupported());
+    }
+    if t.checks.iter().any(|c| c.name == b.name) {
+        return Err(unsupported());
+    }
+    if b.if_exists {
+        ctx.notice(
+            Severity::Notice,
+            sqlstate::UNDEFINED_OBJECT,
+            format!(
+                "constraint \"{}\" of relation \"{}\" does not exist, skipping",
+                b.name, t.name
+            ),
+            None,
+        );
+        return Ok("ALTER TABLE".into());
+    }
+    Err(Error::new(
+        sqlstate::UNDEFINED_OBJECT,
+        format!(
+            "constraint \"{}\" of relation \"{}\" does not exist",
+            b.name, t.name
+        ),
+    ))
 }
 
 fn no_matching_unique(table: &str) -> impl FnOnce() -> Error + '_ {
@@ -990,7 +1219,7 @@ mod fk_tests {
     }
 
     #[test]
-    fn no_matching_unique_index_is_42830_and_existing_check_is_unsupported() {
+    fn no_matching_unique_index_is_42830_and_existing_check_passes_on_empty_tables() {
         let mut h = Harness::new();
         let p = parent(&mut h);
         let c = child(&mut h);
@@ -1011,10 +1240,9 @@ mod fk_tests {
             "number of referencing and referenced columns for foreign key disagree"
         );
         let fk = bound(&p, &[2, 3], &[1, 2]);
-        let e = h
-            .run(|ctx| create_foreign_key(ctx, &c, &fk, ResolvedParent::Existing(&p), true))
-            .unwrap_err();
-        assert_eq!(e.sqlstate, sqlstate::FEATURE_NOT_SUPPORTED);
+        // 子が空なら既存の行の検査は通る。
+        h.run(|ctx| create_foreign_key(ctx, &c, &fk, ResolvedParent::Existing(&p), true))
+            .unwrap();
     }
 
     #[test]

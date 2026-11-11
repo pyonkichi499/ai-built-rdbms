@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use super::ddl_ext::database::{BoundAlterDatabase, BoundCreateDatabase, BoundDropDatabase};
-use super::ddl_ext::foreign_key::{BoundAddForeignKey, BoundDropConstraint};
+use super::ddl_ext::foreign_key::{BoundAddForeignKey, BoundDropConstraint, BoundForeignKey};
 use super::ddl_ext::lock_table::BoundLockTable;
 use super::ddl_ext::role::{BoundAlterRole, BoundCreateRole, BoundDropRole};
 use super::ddl_ext::vacuum::BoundAnalyze;
@@ -332,6 +332,7 @@ pub enum BoundDdl {
     AlterTableAddConstraint(BoundAlterTableAddConstraint),
     AlterTableAddCheck(BoundAlterTableAddCheck),
     AlterTableOwner(BoundAlterTableOwner),
+    AlterTableAddColumn(BoundAlterTableAddColumn),
     Truncate(BoundTruncate),
     /// VACUUM と ANALYZE（何もしない）。
     Vacuum(BoundVacuum),
@@ -366,6 +367,8 @@ pub struct BoundCreateTable {
     pub options: Vec<RelOption>,
     /// 既定値の式が `regclass` 定数で指す既存のリレーション: (attnum, リレーションの OID)。
     pub default_refs: Vec<(i16, Oid)>,
+    /// `REFERENCES` / `FOREIGN KEY`（M5 07）。書かれた順。
+    pub foreign_keys: Vec<BoundForeignKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -460,6 +463,16 @@ pub struct BoundAlterTableAddCheck {
     pub expr_sql: String,
     pub no_inherit: bool,
     pub expr: Option<BoundExpr>,
+}
+
+/// `ALTER TABLE ... ADD COLUMN`（NULL 可・既定値なしの列だけ）。
+#[derive(Debug, Clone)]
+pub struct BoundAlterTableAddColumn {
+    pub target: AlterTarget,
+    /// 追加する列（`attnum` は末尾）。`Missing` のときと、`IF NOT EXISTS` で既にあるときは `None`。
+    pub column: Option<ColumnDef>,
+    /// `IF NOT EXISTS` で列が既にあったときの NOTICE に使う（列名）。
+    pub skipped: Option<String>,
 }
 
 #[derive(Debug, Clone)]

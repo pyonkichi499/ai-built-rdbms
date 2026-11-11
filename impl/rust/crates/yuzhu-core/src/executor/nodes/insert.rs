@@ -97,6 +97,7 @@ impl Executor for InsertExec {
                 return Ok(Some(out));
             }
         }
+        crate::executor::ri::finish_statement(ctx)?;
         self.done = true;
         Ok(None)
     }

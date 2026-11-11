@@ -176,6 +176,7 @@ impl Executor for DeleteExec {
                 return Ok(Some(out));
             }
         }
+        crate::executor::ri::finish_statement(ctx)?;
         self.done = true;
         Ok(None)
     }

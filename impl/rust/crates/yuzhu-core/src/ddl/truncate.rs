@@ -28,6 +28,9 @@ pub fn truncate(ctx: &mut DdlCtx<'_>, b: &BoundTruncate) -> Result<String> {
             return Err(system_catalog_error(&t.name));
         }
     }
+    // 1b. 外部キーが参照している表は、参照する表も同じ TRUNCATE に含まれていなければ拒否（07 §6.7）。
+    let oids: Vec<_> = tables.iter().map(|t| t.oid).collect();
+    super::constraint::check_truncate_fks(ctx, &oids, b.cascade)?;
     // 2.
     let w = ctx.write_ctx()?;
     // 3.

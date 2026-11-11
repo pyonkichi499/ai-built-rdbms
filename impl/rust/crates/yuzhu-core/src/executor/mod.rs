@@ -72,6 +72,24 @@ pub trait RuntimeInfo: std::fmt::Debug {
             "waiting for another transaction is not wired into this runtime",
         ))
     }
+    /// 最新のスナップショットを取る（登録される。Drop で外れる。RI の検査が使う。M5 07 §5.7）。
+    /// 取れない実装（単体テスト）は `None`（呼び出し側は文のスナップショットで代用する）。
+    fn latest_snapshot(
+        &self,
+        _own: Option<crate::txn::Xid>,
+        _curcid: crate::txn::CommandId,
+    ) -> Option<crate::txn::RegisteredSnapshot> {
+        None
+    }
+    /// リレーションロックをトランザクションスコープで取る（RI が文の終わりに相手の表を開く前に呼ぶ。M5 07 §5.9）。
+    /// 呼ぶときはページのラッチもピンも持っていない。ロック表を持たない実装は何もしない。
+    fn lock_relation(
+        &self,
+        _rel: crate::types::Oid,
+        _mode: crate::txn::lock::LockMode,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// `InterruptFlag::check` に委ねる（`pg_sleep` が 10ms ごとに呼ぶ）。
     fn check_interrupts(&self) -> Result<()>;
     /// 現在のトランザクションに割り当て済みの XID（未割り当てなら `None`）。
@@ -193,6 +211,8 @@ pub struct ExecCtx<'a> {
     pub xact_snapshot: Option<&'a Snapshot>,
     /// Extended Query の `$n` の値（添字は `n - 1`。Simple Query では空）。
     pub bind_params: &'a [Datum],
+    /// 外部キーのイベントキュー（1 文の間だけ。M5 07 §4.4）。
+    pub ri: ri::queue::RiQueue,
 }
 
 /// `ExecCtx` が所有する実行時の状態の束。中断中のポータルが持ち越すために
@@ -357,6 +377,7 @@ impl<'a> ExecCtx<'a> {
             wait: env.wait,
             xact_snapshot: env.xact_snapshot,
             bind_params: env.bind_params,
+            ri: ri::queue::RiQueue::new(),
         }
     }
 

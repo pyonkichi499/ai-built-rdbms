@@ -805,16 +805,15 @@ mod tests {
             return;
         }
         let r = s.settle().unwrap();
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].0, a);
-        assert_eq!(r[0].1.as_ref().unwrap_err().sqlstate.code(), "40P01");
-        // The victim's locks go away at its ROLLBACK; then `b` goes on.
-        assert_eq!(s.blocked(), vec![b]);
+        // As in PostgreSQL, the victim's transaction is aborted when the error is raised: its locks go
+        // away at once and `b` goes on without waiting for the ROLLBACK.
+        assert_eq!(r.len(), 2);
+        let victim = r.iter().find(|(x, _)| *x == a).unwrap();
+        assert_eq!(victim.1.as_ref().unwrap_err().sqlstate.code(), "40P01");
+        let survivor = r.iter().find(|(x, _)| *x == b).unwrap();
+        assert!(survivor.1.is_ok());
+        assert!(s.blocked().is_empty());
         done(s.submit(a, "ROLLBACK").unwrap()).unwrap();
-        let r = s.settle().unwrap();
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].0, b);
-        assert!(r[0].1.is_ok());
         done(s.submit(b, "COMMIT").unwrap()).unwrap();
         s.abandon();
     }

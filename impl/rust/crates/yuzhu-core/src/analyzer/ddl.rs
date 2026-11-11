@@ -10,6 +10,7 @@ use super::bound::{
     BoundDropTable, BoundExpr, OwnedByTarget, SeqOwner,
 };
 use super::ddl_constraint::{analyze_index_constraints, convert_options};
+use super::ddl_ext::foreign_key::{FkChild, bind_foreign_key};
 use super::expr::{ExprCtx, sole_column_ref};
 use super::scope::{ParseExprKind, ScopeColumn, ScopeRel, ScopeStack};
 use super::select::display_name;
@@ -23,9 +24,9 @@ use crate::ddl::depend::collect_regclass_refs;
 use crate::error::{Error, Result, Span, sqlstate};
 use crate::sql::ast::{
     AlterSequence, AlterSequenceAction, ColumnConstraintKind, CreateSequence, CreateTable,
-    DropSequence, DropTable, Expr, GeneratedWhen, Ident, Literal, ObjectName, OverridingKind,
-    SeqOption, SeqOptionKind, SeqPersistence, SourceExpr, TableConstraintKind, TableElement,
-    TypeName,
+    DropSequence, DropTable, Expr, ForeignKeySpec, GeneratedWhen, Ident, Literal, ObjectName,
+    OverridingKind, SeqOption, SeqOptionKind, SeqPersistence, SourceExpr, TableConstraintKind,
+    TableElement, TypeName,
 };
 use crate::types::{Oid, SqlType, oid, typmod};
 
@@ -376,6 +377,7 @@ impl Analyzer<'_> {
                 sequences: vec![],
                 options: vec![],
                 default_refs: vec![],
+                foreign_keys: vec![],
             });
         }
 
@@ -387,6 +389,7 @@ impl Analyzer<'_> {
         let mut columns: Vec<ColumnDef> = Vec::new();
         let mut default_exprs: Vec<Option<&SourceExpr>> = Vec::new();
         let mut checks: Vec<PendingCheck<'_>> = Vec::new();
+        let mut fk_specs: Vec<&ForeignKeySpec> = Vec::new();
         let mut sequences: Vec<BoundCreateSequence> = Vec::new();
         // 同じ文の中で先に決めた名前（表自身・シーケンス）。
         let mut taken_relations: HashSet<String> = HashSet::from([name.clone()]);
@@ -496,12 +499,7 @@ impl Analyzer<'_> {
                                 sequences.push(seq);
                                 identity = Some(identity_kind(*when));
                             }
-                            ColumnConstraintKind::References { .. } => {
-                                return Err(Error::not_supported(
-                                    "FOREIGN KEY constraints are not supported yet",
-                                )
-                                .with_span(c.span));
-                            }
+                            ColumnConstraintKind::References(spec) => fk_specs.push(spec),
                         }
                         st.both(c.span)?;
                     }
@@ -526,12 +524,7 @@ impl Analyzer<'_> {
                         expr: e,
                     }),
                     TableConstraintKind::PrimaryKey(_) | TableConstraintKind::Unique(_) => {}
-                    TableConstraintKind::ForeignKey { .. } => {
-                        return Err(Error::not_supported(
-                            "FOREIGN KEY constraints are not supported yet",
-                        )
-                        .with_span(tc.span));
-                    }
+                    TableConstraintKind::ForeignKey(spec) => fk_specs.push(spec),
                 },
             }
         }
@@ -626,6 +619,24 @@ impl Analyzer<'_> {
             });
         }
 
+        // Pass 4: FOREIGN KEY（名前は CHECK・PRIMARY KEY / UNIQUE が取った後に決める）。
+        let mut fk_taken: Vec<String> = taken.iter().cloned().collect();
+        fk_taken.sort_unstable();
+        let mut foreign_keys = Vec::with_capacity(fk_specs.len());
+        for spec in fk_specs {
+            foreign_keys.push(bind_foreign_key(
+                self.catalog,
+                FkChild::New {
+                    schema: &schema,
+                    name: &name,
+                    columns: &columns,
+                    index_constraints: &constraints,
+                },
+                spec,
+                &mut fk_taken,
+            )?);
+        }
+
         Ok(BoundCreateTable {
             schema,
             name,
@@ -636,6 +647,7 @@ impl Analyzer<'_> {
             sequences,
             options: convert_options(&ct.options),
             default_refs,
+            foreign_keys,
         })
     }
 

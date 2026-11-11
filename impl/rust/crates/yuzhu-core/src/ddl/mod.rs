@@ -269,6 +269,7 @@ pub fn execute(ctx: &mut DdlCtx<'_>, ddl: BoundDdl) -> Result<String> {
         BoundDdl::AlterTableAddConstraint(b) => constraint::add_constraint(ctx, &b),
         BoundDdl::AlterTableAddCheck(b) => constraint::add_check(ctx, &b),
         BoundDdl::AlterTableOwner(b) => constraint::alter_owner(ctx, &b),
+        BoundDdl::AlterTableAddColumn(b) => constraint::add_column(ctx, &b),
         BoundDdl::Truncate(b) => truncate::truncate(ctx, &b),
         BoundDdl::Vacuum(b) => vacuum::vacuum(ctx, &b),
         BoundDdl::CreateSequence(b) => sequence::create_sequence(ctx, &b),
@@ -281,12 +282,8 @@ pub fn execute(ctx: &mut DdlCtx<'_>, ddl: BoundDdl) -> Result<String> {
         BoundDdl::AlterRole(b) => role::alter_role(ctx, &b),
         BoundDdl::DropRole(b) => role::drop_role(ctx, &b),
         BoundDdl::AlterDatabase(_) => Err(stub_not_supported("ALTER DATABASE")),
-        BoundDdl::AlterTableAddForeignKey(_) => {
-            Err(stub_not_supported("ALTER TABLE ... ADD FOREIGN KEY"))
-        }
-        BoundDdl::AlterTableDropConstraint(_) => {
-            Err(stub_not_supported("ALTER TABLE ... DROP CONSTRAINT"))
-        }
+        BoundDdl::AlterTableAddForeignKey(b) => constraint::add_foreign_key(ctx, &b),
+        BoundDdl::AlterTableDropConstraint(b) => constraint::drop_constraint(ctx, &b),
         // `execute_standalone` が処理する（トランザクションを自分で閉じて開き直す文）。
         BoundDdl::CreateDatabase(_) | BoundDdl::DropDatabase(_) => Err(Error::internal(
             "CREATE DATABASE / DROP DATABASE must run through execute_standalone",
@@ -593,6 +590,7 @@ pub(crate) mod testkit {
             sequences: Vec::new(),
             options: Vec::new(),
             default_refs: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 

@@ -260,9 +260,22 @@ fn alter_table() {
         panic!()
     };
     assert_eq!(a.action, AlterTableAction::OwnerTo(RoleSpec::Public));
+    let Statement::AlterTable(a) = one("ALTER TABLE t ADD COLUMN IF NOT EXISTS b int") else {
+        panic!()
+    };
+    assert!(matches!(
+        a.action,
+        AlterTableAction::AddColumn { if_not_exists: true, column } if column.name.value == "b"
+    ));
+    let Statement::AlterTable(a) = one("ALTER TABLE t DROP CONSTRAINT IF EXISTS c CASCADE") else {
+        panic!()
+    };
+    assert!(matches!(
+        a.action,
+        AlterTableAction::DropConstraint { name, if_exists: true, cascade: true } if name.value == "c"
+    ));
     for (sql, what) in [
-        ("ALTER TABLE t ADD COLUMN b int", "ADD COLUMN"),
-        ("ALTER TABLE t DROP CONSTRAINT c", "DROP CONSTRAINT"),
+        ("ALTER TABLE t DROP COLUMN c", "DROP COLUMN"),
         ("ALTER TABLE t RENAME TO u", "RENAME"),
     ] {
         let Statement::AlterTable(a) = one(sql) else {

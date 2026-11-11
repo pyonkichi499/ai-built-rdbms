@@ -65,6 +65,8 @@ pub struct BoundDropConstraint {
     pub name: String,
     pub if_exists: bool,
     pub cascade: bool,
+    /// `ALTER TABLE IF EXISTS` で表が無かった（実行すると NOTICE だけ）。
+    pub missing: bool,
 }
 
 /// 子の対象。CREATE TABLE では、作成中の列と PK / UNIQUE の一覧から解決する。
