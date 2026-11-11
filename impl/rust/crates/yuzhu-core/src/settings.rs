@@ -1217,8 +1217,8 @@ impl Settings {
             .filter(|k| is_custom(k) && !mark.session.contains_key(*k))
             .cloned()
             .collect();
-        self.session = mark.session.clone();
-        self.current = mark.current.clone();
+        self.session.clone_from(&mark.session);
+        self.current.clone_from(&mark.current);
         for k in created {
             self.session.insert(k.clone(), String::new());
             self.current.insert(k, String::new());
