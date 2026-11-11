@@ -50,8 +50,15 @@ connection b
 statement ok
 SET lock_timeout = '300ms'
 
+# KD-1: yuzhu の MultiXact は簡易版（更新者を入れない）ので、非キー列の UPDATE も KEY SHARE と衝突して待つ。
 connection b
+skipif yuzhu
 statement ok
+UPDATE rowlock_for_key_share_t SET v = 1 WHERE id = 1
+
+connection b
+onlyif yuzhu
+statement error (55P03)
 UPDATE rowlock_for_key_share_t SET v = 1 WHERE id = 1
 
 connection b
@@ -63,10 +70,18 @@ statement ok
 COMMIT
 
 connection a
+skipif yuzhu
 query II
 SELECT id, v FROM rowlock_for_key_share_t
 ----
 1 1
+
+connection a
+onlyif yuzhu
+query II
+SELECT id, v FROM rowlock_for_key_share_t
+----
+1 0
 
 # NO KEY UPDATE を持つ側から見た衝突
 connection a

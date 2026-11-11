@@ -874,6 +874,17 @@ pub struct AlterTable {
 pub enum AlterTableAction {
     /// `ADD [CONSTRAINT n] PRIMARY KEY | UNIQUE | CHECK | FOREIGN KEY ...`.
     AddConstraint(TableConstraint),
+    /// `ADD [COLUMN] [IF NOT EXISTS] column_definition`.
+    AddColumn {
+        if_not_exists: bool,
+        column: ColumnDefinition,
+    },
+    /// `DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]`.
+    DropConstraint {
+        name: Ident,
+        if_exists: bool,
+        cascade: bool,
+    },
     /// `OWNER TO role`.
     OwnerTo(RoleSpec),
     /// Valid PostgreSQL syntax that is not supported (the analyzer gives

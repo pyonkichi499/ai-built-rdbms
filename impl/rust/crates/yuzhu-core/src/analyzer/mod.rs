@@ -133,6 +133,15 @@ impl Analyzer<'_> {
                 ddl_index::BoundAlterTable::AddCheck(x) => {
                     BoundStatement::Ddl(BoundDdl::AlterTableAddCheck(x))
                 }
+                ddl_index::BoundAlterTable::AddForeignKey(x) => {
+                    BoundStatement::Ddl(BoundDdl::AlterTableAddForeignKey(x))
+                }
+                ddl_index::BoundAlterTable::DropConstraint(x) => {
+                    BoundStatement::Ddl(BoundDdl::AlterTableDropConstraint(x))
+                }
+                ddl_index::BoundAlterTable::AddColumn(x) => {
+                    BoundStatement::Ddl(BoundDdl::AlterTableAddColumn(x))
+                }
                 ddl_index::BoundAlterTable::Owner(x) => {
                     BoundStatement::Ddl(BoundDdl::AlterTableOwner(x))
                 }

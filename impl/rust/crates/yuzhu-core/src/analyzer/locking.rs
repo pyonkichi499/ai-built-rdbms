@@ -101,7 +101,7 @@ impl TableRefId {
 
 /// 最上位の `FOR` 句を外した問い合わせと、外した句。最上位に `FOR` が無ければ `None`。
 /// 外枠が ORDER BY / LIMIT / WITH を持たない括弧 `((select ... for update))` は中まで見る。
-fn split_locking(q: &Query) -> Option<(Query, Vec<LockingClause>)> {
+pub(super) fn split_locking(q: &Query) -> Option<(Query, Vec<LockingClause>)> {
     if !q.locking.is_empty() {
         let mut stripped = q.clone();
         let clauses = std::mem::take(&mut stripped.locking);
@@ -190,10 +190,17 @@ fn nullable_rtes(item: &FromItem, nullable: bool, out: &mut Vec<RteId>) {
 impl Analyzer<'_> {
     /// 最上位の問い合わせ（`Statement::Query` と `INSERT ... SELECT` の SELECT）の解析。`FOR` 句を解決する。
     pub(super) fn analyze_top_query(&self, q: &Query, env: &QueryEnv<'_>) -> Result<BoundQuery> {
-        let Some((stripped, clauses)) = split_locking(q) else {
-            return self.analyze_query(q, env);
-        };
-        let mut bq = self.analyze_query(&stripped, env)?;
+        self.analyze_query(q, env)
+    }
+
+    /// `FOR` 句つきの問い合わせ（最上位でも入れ子でも）。句を外して解析し、できた `BoundSelect` に句を解決する。
+    pub(super) fn analyze_locking_query(
+        &self,
+        stripped: &Query,
+        clauses: &[LockingClause],
+        env: &QueryEnv<'_>,
+    ) -> Result<BoundQuery> {
+        let mut bq = self.analyze_query(stripped, env)?;
         let strength = clauses[0].strength.as_str();
         match &mut bq.body {
             BoundSetExpr::SetOp { .. } => {
@@ -218,28 +225,98 @@ impl Analyzer<'_> {
                     ))
                     .with_span(clauses[0].span));
                 }
-                sel.locking = resolve_locking(sel, &clauses)?;
+                resolve_locking(sel, clauses)?;
             }
         }
         Ok(bq)
     }
 }
 
+/// FROM の副問い合わせに `FOR` を押し下げる（PostgreSQL の `markQueryForLocking`）。副問い合わせの
+/// 表（と、その中の副問い合わせ）をすべて同じ強度でロック対象にする。
+fn mark_subquery(
+    q: &mut BoundQuery,
+    strength: LockTupleMode,
+    wait: RowWait,
+    lc: &LockingClause,
+) -> Result<()> {
+    let s = lc.strength.as_str();
+    let sel = match &mut q.body {
+        BoundSetExpr::Select(sel) => sel,
+        BoundSetExpr::SetOp { .. } => {
+            return Err(Error::not_supported(format!(
+                "FOR {s} is not allowed with UNION/INTERSECT/EXCEPT"
+            ))
+            .with_span(lc.span));
+        }
+        BoundSetExpr::Values { .. } => {
+            return Err(
+                Error::not_supported(format!("FOR {s} cannot be applied to VALUES"))
+                    .with_span(lc.span),
+            );
+        }
+    };
+    check_select_locking(sel, lc)?;
+    let mut rtes = Vec::new();
+    for (i, rte) in sel.rtable.iter().enumerate() {
+        if matches!(rte.kind, RteKind::Table { .. } | RteKind::Subquery { .. }) {
+            rtes.push(i);
+        }
+    }
+    let mut new_clause_rtes = Vec::new();
+    for i in rtes {
+        let id =
+            RteId(u16::try_from(i).map_err(|_| Error::internal("too many range table entries"))?);
+        match &mut sel.rtable[i].kind {
+            RteKind::Table { table } => match table.kind {
+                RelKind::Sequence => {
+                    return Err(Error::new(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        format!("cannot lock rows in sequence \"{}\"", table.name),
+                    )
+                    .with_span(lc.span));
+                }
+                RelKind::Virtual => {}
+                RelKind::Table | RelKind::Index => new_clause_rtes.push(id),
+            },
+            RteKind::Subquery { query } => mark_subquery(query, strength, wait, lc)?,
+            _ => {}
+        }
+    }
+    let mut nullable = Vec::new();
+    for item in &sel.from {
+        nullable_rtes(item, false, &mut nullable);
+    }
+    if new_clause_rtes.iter().any(|id| nullable.contains(id)) {
+        return Err(Error::not_supported(format!(
+            "FOR {} cannot be applied to the nullable side of an outer join",
+            mode_words(strength)
+        )));
+    }
+    if !new_clause_rtes.is_empty() {
+        sel.locking.push(BoundLockingClause {
+            strength,
+            wait,
+            rtes: new_clause_rtes,
+        });
+    }
+    Ok(())
+}
+
 /// 句を解決し、RTE ごとにまとめた `BoundSelect.locking` を作る（§6.4 の順に検査する）。
-fn resolve_locking(
-    sel: &BoundSelect,
-    clauses: &[LockingClause],
-) -> Result<Vec<BoundLockingClause>> {
+#[allow(clippy::too_many_lines)]
+fn resolve_locking(sel: &mut BoundSelect, clauses: &[LockingClause]) -> Result<()> {
     // RTE ごとの (最強の強度, 強い方の wait)。
     let mut marks: Vec<Option<(LockTupleMode, RowWait)>> = vec![None; sel.rtable.len()];
+    // 副問い合わせの RTE に付いた句（押し下げるときのエラーの位置と文言に使う）。
+    let mut sub_clause: Vec<Option<&LockingClause>> = vec![None; sel.rtable.len()];
     for lc in clauses {
         check_select_locking(sel, lc)?;
         let mut targets = Vec::new();
         if lc.of.is_empty() {
             for (i, rte) in sel.rtable.iter().enumerate() {
                 match &rte.kind {
-                    RteKind::Table { .. } => targets.push(i),
-                    RteKind::Subquery { .. } => return Err(subquery_error(lc)),
+                    RteKind::Table { .. } | RteKind::Subquery { .. } => targets.push(i),
                     // JOIN・関数・VALUES・CTE の参照は黙って無視する。
                     _ => {}
                 }
@@ -250,8 +327,25 @@ fn resolve_locking(
             }
         }
         for i in targets {
-            let RteKind::Table { table } = &sel.rtable[i].kind else {
-                continue;
+            let table = match &sel.rtable[i].kind {
+                RteKind::Table { table } => table,
+                RteKind::Subquery { .. } => {
+                    sub_clause[i] = Some(lc);
+                    let new = (tuple_mode(lc.strength), row_wait(lc.wait));
+                    marks[i] = Some(match marks[i] {
+                        None => new,
+                        Some((m, w)) => (
+                            m.max(new.0),
+                            if wait_rank(new.1) > wait_rank(w) {
+                                new.1
+                            } else {
+                                w
+                            },
+                        ),
+                    });
+                    continue;
+                }
+                _ => continue,
             };
             match table.kind {
                 RelKind::Sequence => {
@@ -302,6 +396,9 @@ fn resolve_locking(
         let Some((strength, wait)) = *mark else {
             continue;
         };
+        if let RteKind::Subquery { .. } = &sel.rtable[i].kind {
+            continue;
+        }
         let id =
             RteId(u16::try_from(i).map_err(|_| Error::internal("too many range table entries"))?);
         match out
@@ -316,7 +413,17 @@ fn resolve_locking(
             }),
         }
     }
-    Ok(out)
+    // FROM の副問い合わせには句を押し下げる。
+    for (i, mark) in marks.iter().enumerate() {
+        let (Some((strength, wait)), Some(lc)) = (*mark, sub_clause[i]) else {
+            continue;
+        };
+        if let RteKind::Subquery { query } = &mut sel.rtable[i].kind {
+            mark_subquery(query, strength, wait, lc)?;
+        }
+    }
+    sel.locking = out;
+    Ok(())
 }
 
 /// §6.4 の 2〜7（PostgreSQL の `CheckSelectLocking`）。集合演算（1）は呼び出し側。
@@ -335,14 +442,6 @@ fn check_select_locking(sel: &BoundSelect, lc: &LockingClause) -> Result<()> {
         return Ok(());
     };
     Err(Error::not_supported(format!("FOR {s} is not allowed with {what}")).with_span(lc.span))
-}
-
-fn subquery_error(lc: &LockingClause) -> Error {
-    Error::not_supported(format!(
-        "FOR {} on a subquery in the FROM clause is not supported yet",
-        lc.strength.as_str()
-    ))
-    .with_span(lc.span)
 }
 
 /// `OF name` を `rtable` の添字にする（§6.4 の 8〜10）。
@@ -370,8 +469,7 @@ fn resolve_of_name(sel: &BoundSelect, lc: &LockingClause, name: &ObjectName) -> 
         Error::not_supported(format!("FOR {s} cannot be applied to {what}")).with_span(name.span)
     };
     match &sel.rtable[i].kind {
-        RteKind::Table { .. } => Ok(i),
-        RteKind::Subquery { .. } => Err(subquery_error(lc)),
+        RteKind::Table { .. } | RteKind::Subquery { .. } => Ok(i),
         RteKind::Function { .. } => Err(cannot("a function")),
         RteKind::Values { .. } => Err(cannot("VALUES")),
         RteKind::CteRef { .. } => Err(cannot("a WITH query")),
@@ -622,37 +720,50 @@ mod tests {
         );
     }
 
+    fn inner_locking(c: &FakeCatalog, sql: &str) -> Vec<BoundLockingClause> {
+        match query(c, sql).body {
+            BoundSetExpr::Select(s) => match &s.rtable[0].kind {
+                RteKind::Subquery { query } => match &query.body {
+                    BoundSetExpr::Select(i) => i.locking.clone(),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
-    fn yuzhu_specific_errors() {
+    fn locking_is_pushed_into_subqueries() {
         let c = cat();
-        let na = "0A000";
-        expect(
-            &c,
-            "select * from (select * from a) s for update",
-            na,
-            "FOR UPDATE on a subquery in the FROM clause is not supported yet",
+        // 外側の FOR は FROM の副問い合わせの表へ押し下げる。外側自身には表がない。
+        assert!(locking(&c, "select * from (select * from a) s for update").is_empty());
+        let l = inner_locking(&c, "select * from (select * from a) s for update");
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].strength, LockTupleMode::Exclusive);
+        assert_eq!(
+            inner_locking(&c, "select * from (select * from a) s for share of s").len(),
+            1
         );
-        expect(
-            &c,
-            "select * from (select * from a) s for update of s",
-            na,
-            "FOR UPDATE on a subquery in the FROM clause is not supported yet",
-        );
-        // OF が別の表だけを指すなら可。
+        // 副問い合わせ自身の FOR。
+        let l = inner_locking(&c, "select * from (select * from a limit 1 for update) s");
+        assert_eq!(l.len(), 1);
+        // OF が別の表だけを指すなら副問い合わせはロックしない。
         let l = locking(&c, "select * from (select 1) s, a for update of a");
         assert_eq!(l[0].rtes.len(), 1);
         for sql in [
-            "select * from (select * from a for update) s",
             "select * from a where x in (select x from b for update)",
             "with w as (select * from a for update) select * from w",
             "(select x from a for update) union select x from b",
         ] {
-            assert_eq!(e(&c, sql).0, na, "{sql}");
-            assert!(
-                e(&c, sql).1.ends_with("in a subquery is not supported yet"),
-                "{sql}"
-            );
+            assert!(run(&c, sql).is_ok(), "{sql}");
         }
+        expect(
+            &c,
+            "select * from (select count(*) from a) s for update",
+            "0A000",
+            "FOR UPDATE is not allowed with aggregate functions",
+        );
     }
 
     #[test]

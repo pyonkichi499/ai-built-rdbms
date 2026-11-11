@@ -39,6 +39,14 @@ impl FkAction {
         })
     }
 
+    /// この action は子の行を書くか（CASCADE / SET NULL / SET DEFAULT）。
+    pub fn writes_child(self) -> bool {
+        matches!(
+            self,
+            FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault
+        )
+    }
+
     pub fn sql(self) -> &'static str {
         match self {
             FkAction::NoAction => "NO ACTION",

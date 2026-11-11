@@ -395,18 +395,11 @@ SELECT '2024-03-15 10:20:30'::text::timestamp
 ----
 2024-03-15 10:20:30
 
-# timestamp - timestamp は interval を返す（M4 の yuzhu にはない。KD-1）
-# KNOWN-DIFF: KD-1 interval は M5。timestamp - timestamp は 42883
-skipif yuzhu
+# timestamp - timestamp は interval を返す
 query T
 SELECT ('2025-03-15'::timestamp - '2024-03-15'::timestamp)::text
 ----
 365 days
-
-# KNOWN-DIFF: KD-1 interval は M5。timestamp - timestamp は 42883
-onlyif yuzhu
-statement error (42883)
-SELECT '2025-03-15'::timestamp - '2024-03-15'::timestamp
 
 # KNOWN-DIFF: KD-1 interval リテラルは M5
 skipif yuzhu

@@ -234,6 +234,7 @@ pub struct ClassPatch {
     pub reltuples: Option<f32>,
     pub relowner: Option<Oid>,
     pub relchecks: Option<i16>,
+    pub relnatts: Option<i16>,
 }
 
 /// `pg_attribute` の更新。
@@ -1590,6 +1591,42 @@ impl CatalogStore {
         Ok(())
     }
 
+    /// `ALTER TABLE ADD COLUMN`（NULL 可・既定値なし）: `pg_attribute` の行と `relnatts` の加算。
+    pub fn add_column(
+        &self,
+        w: &WriteCtx,
+        snap: &Snapshot,
+        table: &TableDef,
+        column: &ColumnDef,
+    ) -> Result<()> {
+        let row = attribute_row(&AttributeSpec {
+            relid: table.oid,
+            name: &column.name,
+            attnum: column.attnum,
+            ty: column.ty,
+            not_null: column.not_null,
+            has_default: false,
+            catalog_column: false,
+            identity: None,
+        })
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "column \"{}\" has type {} which is not a built-in type",
+                column.name, column.ty.oid
+            ))
+        })?;
+        self.insert_row(w, oids::PG_ATTRIBUTE, &row)?;
+        self.update_class_row(
+            w,
+            snap,
+            table.oid,
+            &ClassPatch {
+                relnatts: Some(column.attnum),
+                ..ClassPatch::default()
+            },
+        )
+    }
+
     /// `ALTER TABLE ADD CHECK`: `pg_constraint(c)` の行、`relchecks` の加算、表への依存（a）。
     pub fn add_check(
         &self,
@@ -1861,6 +1898,9 @@ impl CatalogStore {
                 }
                 if let Some(v) = patch.relchecks {
                     row[col("relchecks")] = Datum::Int2(v);
+                }
+                if let Some(v) = patch.relnatts {
+                    row[col("relnatts")] = Datum::Int2(v);
                 }
                 row
             },

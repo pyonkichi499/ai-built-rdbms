@@ -126,8 +126,12 @@ impl Session {
         sql: &str,
         sink: &mut dyn ResultSink,
     ) -> std::io::Result<()> {
-        let e = self.fail(e, Some(sql));
-        sink.error(&e)?;
+        // The error goes out before the locks are released, as in PostgreSQL
+        // (a waiter released by this abort must not be reported first).
+        let e = self.prepare_error(e, Some(sql));
+        let sent = sink.error(&e);
+        self.abort_for_error();
+        sent?;
         self.flush_parameter_status(sink)
     }
 
@@ -135,7 +139,14 @@ impl Session {
     /// session closing for a FATAL, aborts the transaction (implicit → idle,
     /// block → failed) and resolves the error position against `sql`. Shared by
     /// Simple Query (`report_error`) and Extended Query (`m5/04` §6.2.4, C8).
-    pub(super) fn fail(&mut self, mut e: Error, sql: Option<&str>) -> Error {
+    pub(super) fn fail(&mut self, e: Error, sql: Option<&str>) -> Error {
+        let e = self.prepare_error(e, sql);
+        self.abort_for_error();
+        e
+    }
+
+    /// The error-side half of `fail`: PANIC / FATAL handling and the position.
+    fn prepare_error(&mut self, mut e: Error, sql: Option<&str>) -> Error {
         if e.severity == Severity::Panic {
             // The shared state may be inconsistent: stop the cluster's
             // writes and drop this connection (`m2.md` §5.2 step 10).
@@ -147,19 +158,24 @@ impl Session {
         if e.severity == Severity::Fatal {
             self.closing = true;
         }
-        match self.state {
-            TxState::Implicit => {
-                self.rollback_transaction();
-            }
-            // As in PostgreSQL, a failed block keeps its XID and locks until
-            // ROLLBACK, so others stay blocked behind it (deadlock victims too).
-            TxState::Block => self.state = TxState::Failed,
-            TxState::Idle | TxState::Failed => {}
-        }
         if let Some(sql) = sql {
             e.resolve_position(sql);
         }
         e
+    }
+
+    /// The abort-side half of `fail`: implicit → idle, block → failed.
+    fn abort_for_error(&mut self) {
+        match self.state {
+            TxState::Implicit => {
+                self.rollback_transaction();
+            }
+            TxState::Block => {
+                self.rollback_transaction();
+                self.state = TxState::Failed;
+            }
+            TxState::Idle | TxState::Failed => {}
+        }
     }
 
     // ----- parts shared with Extended Query (`m5/04` §6.2.5, C8) -------------------------
@@ -339,7 +355,7 @@ impl Session {
         Self::check_not_poisoned(&cluster)?;
         let mgr = Arc::clone(cluster.txn_manager());
         // SELECT ... FOR UPDATE も行ロックのために XID を要する（読み取り専用はアナライザが 25006 にする）。
-        let locks_rows = matches!(stmt, Statement::Query(q) if !q.locking.is_empty());
+        let locks_rows = locking::statement_locks_rows(stmt);
         if (write_tag.is_some() || locks_rows)
             && read_only_write.is_none()
             && !self.chars.read_only

@@ -1,36 +1,76 @@
-//! RI が文の途中で開く関係と、制約ごとの検索の計画（`m5/07` §4.4）。
+//! RI が文の途中で開く関係と、制約ごとの検索の計画（`m5/07` §4.4・§6.3）。
 //!
-//! `RiEnv` は session が実装して `RiQueue::new` に渡す（executor は session を `use` しない）。
+//! 相手の表は `ctx.catalog` から引く（文の最初のカタログ用スナップショット）。開く前にリレーションロックを
+//! 取る（`RuntimeInfo::lock_relation`。§5.9）。
 
 use std::sync::Arc;
 
-use super::keys::RiKeyCmp;
+use super::keys::{RiKeyCmp, classify_pair};
 use crate::catalog::TableDef;
 use crate::catalog::fk::ForeignKeyDef;
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::executor::ExecCtx;
+use crate::executor::dml::RowChecker;
 use crate::planner::physical::{PhysCheck, PhysExpr};
 use crate::storage::{IndexHandle, RelHandle};
-use crate::txn::{CommandId, RegisteredSnapshot, Xid};
+use crate::txn::lock::LockMode;
 use crate::types::Oid;
-
-/// RI が必要とするもの。
-pub trait RiEnv: Send + Sync + std::fmt::Debug {
-    /// リレーションロックを取った後に呼ぶ（FK-D17）。カタログ用スナップショットを取り直して最新の定義を読み、
-    /// `RelHandle`・NOT NULL・CHECK・DEFAULT の実行用の式を作って返す。
-    fn open_relation(&self, oid: Oid) -> Result<RiRel>;
-    /// 最新のスナップショットを取る（登録される。Drop で外れる）。
-    fn latest_snapshot(&self, own: Option<Xid>, curcid: CommandId) -> RegisteredSnapshot;
-}
 
 /// RI が開いた表。
 #[derive(Debug)]
 pub struct RiRel {
     pub def: Arc<TableDef>,
     pub rel: RelHandle,
-    pub not_null: Vec<bool>,
-    pub checks: Vec<PhysCheck>,
-    /// 列ごとの DEFAULT（式を持たない列は `None`）。
+    /// 書き込む相手（CASCADE / SET NULL / SET DEFAULT の子）のときだけ `Some`。NOT NULL と CHECK の検査。
+    pub checker: Option<RowChecker>,
+    /// 列ごとの DEFAULT（式を持たない列は `None`）。書き込む相手のときだけ入る。
     pub defaults: Vec<Option<PhysExpr>>,
+}
+
+impl RiRel {
+    /// 表 `oid` を開く。`for_write` なら NOT NULL / CHECK / DEFAULT の実行用の式も作る。
+    pub fn open(ctx: &ExecCtx<'_>, oid: Oid, for_write: bool) -> Result<RiRel> {
+        let def = ctx.catalog.table_by_oid(oid)?.ok_or_else(|| {
+            Error::internal(format!(
+                "relation with OID {oid} referenced by a foreign key does not exist"
+            ))
+        })?;
+        let rel = RelHandle::from_table(&def);
+        if !for_write {
+            return Ok(RiRel {
+                def,
+                rel,
+                checker: None,
+                defaults: Vec::new(),
+            });
+        }
+        let checks = crate::analyzer::analyze_table_checks_bound(ctx.catalog, &def)?
+            .iter()
+            .map(|c| {
+                Ok(PhysCheck {
+                    name: c.name.clone(),
+                    expr: crate::expr::walk::lower_single_rel(&c.expr)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let not_null = def.columns.iter().map(|c| c.not_null).collect();
+        let defaults = def
+            .columns
+            .iter()
+            .map(|c| {
+                crate::analyzer::analyze_column_default_in_table(ctx.catalog, &def, c)?
+                    .map(|e| crate::expr::walk::lower_single_rel(&e))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let checker = RowChecker::new(def.oid, def.name.clone(), not_null, checks);
+        Ok(RiRel {
+            def,
+            rel,
+            checker: Some(checker),
+            defaults,
+        })
+    }
 }
 
 /// 制約ごとの検索の計画。初めて使うときに作ってキューに覚える。
@@ -46,6 +86,99 @@ pub struct FkPlan {
     pub parent_perm: Vec<usize>,
     /// 子で使える索引（FK-D12）とその並べ替え。`None` なら全件走査。
     pub child_index: Option<(IndexHandle, Vec<usize>)>,
+}
+
+/// 何のために計画を使うか（取るリレーションロックを決める。§5.9）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlanFor {
+    /// 子の検査: 親に `RowShare`。
+    CheckParent,
+    /// 親側の検査: 子に `RowShare`。
+    ParentGone,
+    /// CASCADE / SET NULL / SET DEFAULT: 子に `RowExclusive`。
+    Action,
+}
+
+/// `fk` の計画を返す（なければ作ってキューに覚える）。作る前にロックを取る（FK-D17）。
+pub fn plan(
+    ctx: &mut ExecCtx<'_>,
+    fk: &Arc<ForeignKeyDef>,
+    purpose: PlanFor,
+) -> Result<Arc<FkPlan>> {
+    let (oid, mode) = match purpose {
+        PlanFor::CheckParent => (fk.parent, LockMode::RowShare),
+        PlanFor::ParentGone => (fk.child, LockMode::RowShare),
+        PlanFor::Action => (fk.child, LockMode::RowExclusive),
+    };
+    if ctx.ri.mark_locked(oid, mode) {
+        ctx.runtime.lock_relation(oid, mode)?;
+    }
+    if let Some(p) = ctx.ri.plan_cached(fk.oid) {
+        return Ok(Arc::clone(p));
+    }
+    let writes = fk.on_delete.writes_child() || fk.on_update.writes_child();
+    let child = open_cached(ctx, fk.child, writes)?;
+    let parent = if fk.parent == fk.child {
+        Arc::clone(&child)
+    } else {
+        open_cached(ctx, fk.parent, false)?
+    };
+    let col_ty = |t: &TableDef, attnum: i16| {
+        t.columns
+            .iter()
+            .find(|c| c.attnum == attnum)
+            .map(|c| c.ty)
+            .ok_or_else(|| Error::internal("foreign key column does not exist"))
+    };
+    let mut cmp = Vec::with_capacity(fk.child_cols.len());
+    for (c, p) in fk.child_cols.iter().zip(&fk.parent_cols) {
+        let (ct, pt) = (col_ty(&child.def, *c)?, col_ty(&parent.def, *p)?);
+        cmp.push(
+            classify_pair(ct, pt)
+                .ok_or_else(|| Error::internal("foreign key columns have incompatible types"))?,
+        );
+    }
+    let parent_index = parent
+        .rel
+        .indexes
+        .iter()
+        .find(|i| i.oid == fk.parent_index)
+        .cloned()
+        .ok_or_else(|| Error::internal("the unique index of a foreign key does not exist"))?;
+    let attnums: Vec<i16> = parent_index.columns.iter().map(|c| c.attnum).collect();
+    let parent_perm = index_perm(&attnums, &fk.parent_cols)
+        .ok_or_else(|| Error::internal("the unique index does not match the foreign key"))?;
+    let child_index = if cmp.iter().all(|c| c.is_direct()) {
+        child.rel.indexes.iter().find_map(|i| {
+            let attnums: Vec<i16> = i.columns.iter().map(|c| c.attnum).collect();
+            prefix_perm(&attnums, &fk.child_cols).map(|perm| (i.clone(), perm))
+        })
+    } else {
+        None
+    };
+    let plan = Arc::new(FkPlan {
+        fk: Arc::clone(fk),
+        child,
+        parent,
+        cmp,
+        parent_index,
+        parent_perm,
+        child_index,
+    });
+    ctx.ri.insert_plan(Arc::clone(&plan));
+    Ok(plan)
+}
+
+/// 表を開く（同じ文の中では 1 回だけ）。書き込む相手として開いたものが、読むだけの開き方を兼ねる。
+fn open_cached(ctx: &mut ExecCtx<'_>, oid: Oid, for_write: bool) -> Result<Arc<RiRel>> {
+    if let Some(r) = ctx.ri.rel(oid)
+        && (!for_write || r.checker.is_some())
+    {
+        return Ok(Arc::clone(r));
+    }
+    let rel = Arc::new(RiRel::open(ctx, oid, for_write)?);
+    ctx.ri.insert_rel(oid, Arc::clone(&rel));
+    Ok(rel)
 }
 
 /// `parent_index` の列順に対する FK のキーの並べ替え `perm` を求める。

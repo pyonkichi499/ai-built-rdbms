@@ -28,6 +28,7 @@ pub fn insert_with_indexes(
 ) -> Result<Tid> {
     let tid = ctx.storage.insert(rel, w, row)?;
     insert_index_entries(ctx, rel, w, row, tid)?;
+    super::ri::after_insert(ctx, rel, tid, row)?;
     Ok(tid)
 }
 

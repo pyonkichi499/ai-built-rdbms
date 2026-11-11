@@ -36,6 +36,9 @@ pub(super) enum BoundAlterTable {
     AddConstraint(BoundAlterTableAddConstraint),
     AddCheck(super::bound::BoundAlterTableAddCheck),
     Owner(BoundAlterTableOwner),
+    AddColumn(super::bound::BoundAlterTableAddColumn),
+    AddForeignKey(super::ddl_ext::foreign_key::BoundAddForeignKey),
+    DropConstraint(super::ddl_ext::foreign_key::BoundDropConstraint),
 }
 
 /// `This operation is not supported for sequences.` など（42809 の DETAIL）。
@@ -322,6 +325,7 @@ impl Analyzer<'_> {
     }
 
     /// `ALTER TABLE [IF EXISTS] [ONLY] name ADD ... | OWNER TO role`。
+    #[allow(clippy::too_many_lines)]
     pub(super) fn analyze_alter_table(&self, at: &AlterTable) -> Result<BoundAlterTable> {
         // 対応しない操作は、表の有無にかかわらず 0A000（表の検索より先）。
         if let AlterTableAction::Other { what, span } = &at.action {
@@ -346,6 +350,17 @@ impl Analyzer<'_> {
                         .with_detail(not_supported_for(kind))
                         .with_span(at.name.span));
                     }
+                    (AlterTableAction::AddColumn { .. }, RelKind::Sequence | RelKind::Index) => {
+                        return Err(Error::new(
+                            sqlstate::WRONG_OBJECT_TYPE,
+                            format!(
+                                "ALTER action ADD COLUMN cannot be performed on relation \"{}\"",
+                                at.name.name().value
+                            ),
+                        )
+                        .with_detail(not_supported_for(kind))
+                        .with_span(at.name.span));
+                    }
                     (AlterTableAction::OwnerTo(_), RelKind::Index) => {
                         return Err(Error::new(
                             sqlstate::WRONG_OBJECT_TYPE,
@@ -360,7 +375,50 @@ impl Analyzer<'_> {
             }
         };
         match &at.action {
+            AlterTableAction::DropConstraint {
+                name,
+                if_exists,
+                cascade,
+            } => {
+                let (table_oid, schema, table, missing) = match &target {
+                    AlterTarget::Found(t) => (t.oid, t.schema.clone(), t.name.clone(), false),
+                    AlterTarget::Missing(n) => (0, String::new(), n.clone(), true),
+                };
+                Ok(BoundAlterTable::DropConstraint(
+                    super::ddl_ext::foreign_key::BoundDropConstraint {
+                        table_oid,
+                        schema,
+                        table,
+                        name: name.value.clone(),
+                        if_exists: *if_exists,
+                        cascade: *cascade,
+                        missing,
+                    },
+                ))
+            }
             AlterTableAction::AddConstraint(c) => {
+                if let (ast::TableConstraintKind::ForeignKey(spec), AlterTarget::Found(t)) =
+                    (&c.kind, &target)
+                {
+                    let mut spec = spec.clone();
+                    if spec.name.is_none() {
+                        spec.name.clone_from(&c.name);
+                    }
+                    let fk = super::ddl_ext::foreign_key::bind_foreign_key(
+                        self.catalog,
+                        super::ddl_ext::foreign_key::FkChild::Existing(t),
+                        &spec,
+                        &mut Vec::new(),
+                    )?;
+                    return Ok(BoundAlterTable::AddForeignKey(
+                        super::ddl_ext::foreign_key::BoundAddForeignKey {
+                            child_oid: t.oid,
+                            child_schema: t.schema.clone(),
+                            child_name: t.name.clone(),
+                            fk,
+                        },
+                    ));
+                }
                 if let ast::TableConstraintKind::Check(e) = &c.kind {
                     return self
                         .analyze_add_check(target, c, e)
@@ -372,6 +430,22 @@ impl Analyzer<'_> {
                 };
                 Ok(BoundAlterTable::AddConstraint(
                     BoundAlterTableAddConstraint { target, constraint },
+                ))
+            }
+            AlterTableAction::AddColumn {
+                if_not_exists,
+                column,
+            } => {
+                let (column, skipped) = match &target {
+                    AlterTarget::Found(t) => self.analyze_add_column(t, *if_not_exists, column)?,
+                    AlterTarget::Missing(_) => (None, None),
+                };
+                Ok(BoundAlterTable::AddColumn(
+                    super::bound::BoundAlterTableAddColumn {
+                        target,
+                        column,
+                        skipped,
+                    },
                 ))
             }
             AlterTableAction::OwnerTo(role) => {
@@ -393,6 +467,69 @@ impl Analyzer<'_> {
             }
             AlterTableAction::Other { .. } => unreachable!("handled above"),
         }
+    }
+
+    /// `ADD COLUMN` の列の検査。戻り値は（追加する列, `IF NOT EXISTS` で飛ばした列名）。
+    /// 制約・既定値つきの列は、既存の行を書き換える手段がまだないので 0A000。
+    fn analyze_add_column(
+        &self,
+        t: &TableDef,
+        if_not_exists: bool,
+        cd: &ast::ColumnDefinition,
+    ) -> Result<(Option<crate::catalog::ColumnDef>, Option<String>)> {
+        let name = &cd.name.value;
+        let ty = self.resolve_type_name(&cd.type_name)?;
+        if crate::catalog::schema::SYSTEM_COLUMNS
+            .iter()
+            .any(|(n, _, _)| n == name)
+        {
+            return Err(Error::new(
+                sqlstate::DUPLICATE_COLUMN,
+                format!("column name \"{name}\" conflicts with a system column name"),
+            ));
+        }
+        if t.columns.iter().any(|c| &c.name == name) {
+            if if_not_exists {
+                return Ok((None, Some(name.clone())));
+            }
+            return Err(Error::new(
+                sqlstate::DUPLICATE_COLUMN,
+                format!(
+                    "column \"{name}\" of relation \"{}\" already exists",
+                    t.name
+                ),
+            ));
+        }
+        if let Some(c) = cd
+            .constraints
+            .iter()
+            .find(|c| !matches!(c.kind, ast::ColumnConstraintKind::Null))
+        {
+            return Err(Error::not_supported(
+                "ALTER TABLE ... ADD COLUMN with a constraint or a default is not supported yet",
+            )
+            .with_span(c.span));
+        }
+        let attnum = i16::try_from(t.columns.len() + 1)
+            .ok()
+            .filter(|n| *n <= 1600)
+            .ok_or_else(|| {
+                Error::new(
+                    sqlstate::TOO_MANY_COLUMNS,
+                    "tables can have at most 1600 columns",
+                )
+            })?;
+        Ok((
+            Some(crate::catalog::ColumnDef {
+                name: name.clone(),
+                attnum,
+                ty,
+                not_null: false,
+                default: None,
+                identity: None,
+            }),
+            None,
+        ))
     }
 
     /// `TRUNCATE [TABLE] [ONLY] name [, ...] [RESTART | CONTINUE IDENTITY] [CASCADE | RESTRICT]`。
@@ -798,6 +935,46 @@ mod tests {
             e.hint.as_deref(),
             Some("Use DROP SEQUENCE to remove a sequence.")
         );
+    }
+
+    #[test]
+    fn alter_table_add_column_and_drop_constraint() {
+        let c = catalog();
+        let BoundAlterTable::AddColumn(b) = alter(&c, "ALTER TABLE t1 ADD COLUMN z text").unwrap()
+        else {
+            panic!()
+        };
+        let col = b.column.unwrap();
+        assert_eq!((col.name.as_str(), col.attnum), ("z", 4));
+        assert!(!col.not_null && col.default.is_none());
+        check(
+            alter(&c, "ALTER TABLE t1 ADD COLUMN a int"),
+            "42701",
+            "column \"a\" of relation \"t1\" already exists",
+        );
+        let BoundAlterTable::AddColumn(b) =
+            alter(&c, "ALTER TABLE t1 ADD COLUMN IF NOT EXISTS a int").unwrap()
+        else {
+            panic!()
+        };
+        assert!(b.column.is_none() && b.skipped.as_deref() == Some("a"));
+        check(
+            alter(&c, "ALTER TABLE t1 ADD COLUMN z int NOT NULL"),
+            "0A000",
+            "ALTER TABLE ... ADD COLUMN with a constraint or a default is not supported yet",
+        );
+        let BoundAlterTable::DropConstraint(b) =
+            alter(&c, "ALTER TABLE t1 DROP CONSTRAINT IF EXISTS k CASCADE").unwrap()
+        else {
+            panic!()
+        };
+        assert!(b.if_exists && b.cascade && !b.missing && b.name == "k");
+        let BoundAlterTable::DropConstraint(b) =
+            alter(&c, "ALTER TABLE IF EXISTS nosuch DROP CONSTRAINT k").unwrap()
+        else {
+            panic!()
+        };
+        assert!(b.missing);
     }
 
     #[test]

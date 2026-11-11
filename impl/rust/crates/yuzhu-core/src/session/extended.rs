@@ -805,7 +805,7 @@ impl Session {
 
     /// Bind で計画と実行器を作って持ち越せる文か（ロック句のない SELECT）。
     fn streams(ps: &PreparedStmt) -> bool {
-        matches!(ps.stmt.as_deref(), Some(Statement::Query(q)) if q.locking.is_empty())
+        matches!(ps.stmt.as_deref(), Some(s @ Statement::Query(_)) if !super::locking::statement_locks_rows(s))
     }
 
     /// 共有ストレージバリアを取って `f` を実行し、文の後始末（シーケンス・WAL・ピン）をする。
@@ -971,8 +971,10 @@ impl Session {
         match self.state {
             TxState::Implicit => self.rollback_transaction(),
             TxState::Block => {
-                // The XID and locks stay until ROLLBACK (as in PostgreSQL).
+                let kept = std::mem::take(&mut self.ext.portals);
+                self.rollback_transaction();
                 self.state = TxState::Failed;
+                self.ext.portals = kept;
                 // 実行器とスナップショットは手放す（ポータル自体はトランザクションの終わりまで残る）。
                 for p in self.ext.portals.values_mut() {
                     if matches!(p.run, PortalRun::Select(_)) {

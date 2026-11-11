@@ -4,11 +4,14 @@
 //! 索引は `init_index` だけで `build` はしない。
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
+use super::constraint::{self, ResolvedParent};
 use super::depend::default_value_depends;
 use super::index::{default_key_parts, new_index_columns};
 use super::sequence;
 use super::{DdlCtx, RelOptTarget, validate_reloptions};
+use crate::analyzer::ddl_ext::foreign_key::BoundFkParent;
 use crate::analyzer::query::{
     BoundCreateSequence, BoundCreateTable, BoundDropTable, IndexConstraintKind, SeqOwner,
 };
@@ -138,6 +141,7 @@ pub fn create_table(ctx: &mut DdlCtx<'_>, b: &BoundCreateTable) -> Result<String
     taken.extend(b.sequences.iter().map(|s| s.name.clone()));
     taken.extend(b.checks.iter().map(|c| c.name.clone()));
     let mut new_indexes = Vec::with_capacity(b.constraints.len());
+    let mut created_indexes: Vec<Arc<IndexDef>> = Vec::new();
     for (con, &(index_oid, constraint_oid)) in b.constraints.iter().zip(&oids.index_constraints) {
         let primary = con.kind == IndexConstraintKind::PrimaryKey;
         let parts = default_key_parts(&columns, &con.columns)?;
@@ -182,6 +186,7 @@ pub fn create_table(ctx: &mut DdlCtx<'_>, b: &BoundCreateTable) -> Result<String
             }),
         };
         ctx.create_file(&w, def.locator)?;
+        let def = Arc::new(def);
         ctx.index_store()
             .init_index(&w, &IndexHandle::from_def(&def, &provisional))?;
         new_indexes.push(NewIndex {
@@ -200,6 +205,7 @@ pub fn create_table(ctx: &mut DdlCtx<'_>, b: &BoundCreateTable) -> Result<String
             }),
             stats: EMPTY_INDEX_STATS,
         });
+        created_indexes.push(def);
     }
     // 10.
     let attrdef_pairs: Vec<(i16, Oid)> = columns
@@ -234,6 +240,26 @@ pub fn create_table(ctx: &mut DdlCtx<'_>, b: &BoundCreateTable) -> Result<String
     )?;
     // 11b. `yz_relxid`（03 §3.4）: 作ったトランザクションの XID を凍結境界の初期値にする。
     ctx.db.catalog.insert_relxid(&w, table_oid, w.xid)?;
+    // 11c. FOREIGN KEY（07 §6.6）。新しい表は空なので既存の行の検査は要らない。
+    if !b.foreign_keys.is_empty() {
+        let mut child = provisional;
+        child.indexes = created_indexes;
+        for fk in &b.foreign_keys {
+            let parent = match &fk.parent {
+                BoundFkParent::Existing { oid, .. } => Some(
+                    ctx.catalog
+                        .table_by_oid(*oid)?
+                        .ok_or_else(|| Error::internal("the referenced table does not exist"))?,
+                ),
+                BoundFkParent::SelfTable { .. } => None,
+            };
+            let resolved = match &parent {
+                Some(p) => ResolvedParent::Existing(p),
+                None => ResolvedParent::SelfTable,
+            };
+            constraint::create_foreign_key(ctx, &child, fk, resolved, false)?;
+        }
+    }
     // 12.
     ctx.mark_catalog_dirty();
     Ok("CREATE TABLE".into())

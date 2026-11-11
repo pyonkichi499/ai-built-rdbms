@@ -106,9 +106,9 @@ impl Analyzer<'_> {
     /// unknown 型の出力列を text にする（`INSERT ... SELECT` は false で、対象列が決める）。
     pub(super) fn analyze_query(&self, q: &Query, env: &QueryEnv<'_>) -> Result<BoundQuery> {
         crate::sql::stack::check_stack_depth()?;
-        // 最上位の FOR 句は `analyze_top_query` が外してある。残っているのは入れ子の中の FOR（RW-D9）。
-        if let Some(lc) = q.locking.first() {
-            return Err(super::locking::nested_locking_error(lc));
+        // FOR 句は外して解析し、できた SELECT に句を解決する（最上位でも副問い合わせ・CTE の中でも同じ）。
+        if let Some((stripped, clauses)) = super::locking::split_locking(q) {
+            return self.analyze_locking_query(&stripped, &clauses, env);
         }
         // 括弧つきの問い合わせ: 外枠と内側のどちらかが空なら、1 つにまとめて解析する。
         if let QueryBody::Nested(inner) = &q.body {

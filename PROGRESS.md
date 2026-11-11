@@ -140,3 +140,13 @@ pgbench / psql / COPY のクライアント互換。設計は `spec/design/m4/`�
 - 付随して直したこと: `LockRows` を実行器に結線（`SELECT ... FOR UPDATE` が行ロックを取っていなかった）、ロック句つき SELECT の XID 割り当てと読み取り専用の 25006、`DeleteExec` の待ち・EvalPlanQual・RR の 40001（`Deleted` は RC で行を飛ばす）。詳細は QUESTIONS.md の M5-RR-Q1〜Q5。
 - 確認結果: `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --workspace` すべて通過（yuzhu-core lib 2472 件、新規 `tests/repeatable_read.rs` 10 件、`stress s0_mixed` を含む）。`tests/slt/m1`〜`m4` と `m5/rr` は pg が 258 中 258 通過、yuzhu が 258 中 253 通過（残り 5 件は RETURNING・VACUUM FULL・search_path の権限・日時演算子・その後始末で、変更前の HEAD でも失敗する。変更前は 8 件失敗）。isolation（`--blocking-detection timeout`）は yuzhu が 26 中 17 通過、`lost-update`・`write-skew-rr`・`rr-update-conflict`・`epq-single`・`lock-strength-matrix` を含む。残りの失敗は QUESTIONS.md の末尾に列挙。
 - 未対応: `isolation` の既定の判定（`pg_isolation_test_session_is_blocked` を `$n` つきで準備する）は `$n` パラメータ未対応で動かない。SAVEPOINT、RETURNING、`$n` とバイナリ形式、簡易削除は M5 の残り。
+
+## M5: ロック待ち・外部キー（2026-11-11 JST）
+
+- 失敗した文は、エラーを送ってからトランザクションを中断してロックを手放す（PG と同じ。`5d53170` を戻した）。`deadlock-*` の被害者の ROLLBACK を待たずに相手が進む。
+- 一意検査の待ち（`RuntimeInfo::wait_for_xact`）を結線。`unique-wait` `index-unique-wait` が通る。
+- `FOR UPDATE` などを副問い合わせ（FROM・CTE・SubLink）の中と、副問い合わせへの押し下げに対応（`rowlock/for_update_errors` `for_update_limit_order`）。`for_key_share` は KD-1 の差を `onlyif yuzhu` で分けた。
+- `ALTER TABLE ... ADD COLUMN`（NULL 可・既定値なし）。`lock-table-queue` が通る。
+- 外部キー: CREATE TABLE（列・表制約）、`ALTER TABLE ADD FOREIGN KEY`（既存の行の検査）、`DROP CONSTRAINT`、RI エンジン（`executor/ri/check.rs` `action.rs`、`finish_statement`）を結線。`slt/m5/fk` は 19 件中 16 件が通る（残り 3 件は複数アクションの ALTER とデータ変更 CTE）。`fk-parent-delete-race` が通る。
+- `pg_locks` / `pg_blocking_pids` が自分のロック表を見る（`SessionRuntime::lock_status` / `blocking_pids`）。
+- 詳細と判断は QUESTIONS.md の「M5: ロック待ち・サブクエリ内 FOR UPDATE・ADD COLUMN・外部キー」。

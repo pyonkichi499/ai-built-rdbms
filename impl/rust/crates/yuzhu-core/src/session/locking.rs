@@ -79,6 +79,8 @@ impl Session {
             locks: Some(Arc::clone(cluster.locks())),
             backend: BackendId(self.id),
             db_oid: db.oid,
+            lock_timeout: self.settings.lock_timeout(),
+            deadlock_timeout: self.settings.deadlock_timeout(),
         };
         let wait = lock::WaitCtl {
             lock_timeout: self.settings.lock_timeout(),
@@ -283,6 +285,9 @@ pub(super) struct SessionRuntime<'a> {
     pub(super) locks: Option<Arc<LockManager>>,
     pub(super) backend: BackendId,
     pub(super) db_oid: Oid,
+    /// `wait_for_xact` の中断条件（`lock_timeout` と `deadlock_timeout`）。
+    pub(super) lock_timeout: Option<Duration>,
+    pub(super) deadlock_timeout: Duration,
 }
 
 impl std::fmt::Debug for SessionRuntime<'_> {
@@ -354,6 +359,59 @@ impl RuntimeInfo for SessionRuntime<'_> {
 
     fn check_interrupts(&self) -> Result<()> {
         self.interrupts.check()
+    }
+
+    fn blocking_pids(&self, pid: i32) -> Vec<i32> {
+        let (Some(locks), Ok(id)) = (&self.locks, u64::try_from(pid)) else {
+            return Vec::new();
+        };
+        locks
+            .blocking_backends(BackendId(id))
+            .into_iter()
+            .filter_map(|b| i32::try_from(b.0).ok())
+            .collect()
+    }
+
+    fn lock_status(&self) -> Vec<crate::txn::lock::LockStatusRow> {
+        self.locks
+            .as_ref()
+            .map_or_else(Vec::new, |l| l.lock_status())
+    }
+
+    fn latest_snapshot(
+        &self,
+        own: Option<Xid>,
+        curcid: CommandId,
+    ) -> Option<crate::txn::RegisteredSnapshot> {
+        self.mgr.as_ref().map(|m| m.take_snapshot(own, curcid))
+    }
+
+    fn lock_relation(&self, rel: Oid, mode: LockMode) -> Result<()> {
+        let Some(locks) = &self.locks else {
+            return Ok(());
+        };
+        let ctl = lock::WaitCtl {
+            lock_timeout: self.lock_timeout,
+            deadlock_timeout: self.deadlock_timeout,
+            interrupts: &self.interrupts,
+        };
+        let tag = LockTag::Relation {
+            db: self.db_oid,
+            rel,
+        };
+        locks.acquire(self.backend, tag, mode, LockScope::Transaction, &ctl)
+    }
+
+    fn wait_for_xact(&self, xid: Xid) -> Result<()> {
+        let (Some(locks), Some(mgr)) = (&self.locks, &self.mgr) else {
+            return Err(Error::internal("wait_for_xact without a lock manager"));
+        };
+        let ctl = lock::WaitCtl {
+            lock_timeout: self.lock_timeout,
+            deadlock_timeout: self.deadlock_timeout,
+            interrupts: &self.interrupts,
+        };
+        locks.wait_for_xact(self.backend, xid, &|x| mgr.is_in_progress(x), &ctl)
     }
 
     fn current_xid(&self) -> Option<u64> {
@@ -596,6 +654,14 @@ pub fn collect_lock_requests(stmt: &Statement) -> Vec<LockRequest> {
     let mut c = Collector::default();
     c.statement(stmt);
     c.reqs
+}
+
+/// SELECT が行ロック（`FOR UPDATE` など。副問い合わせの中も含む）を取るか。取るなら XID が要る。
+pub fn statement_locks_rows(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::Query(_))
+        && collect_lock_requests(stmt)
+            .iter()
+            .any(|r| r.mode == LockMode::RowShare && !r.lock_table)
 }
 
 /// `FOR UPDATE` などの対象（PG の `transformLockingClause`）。対象の表は `RowShare`。
@@ -872,7 +938,10 @@ impl Collector {
                     }
                 }
             },
-            ast::AlterTableAction::OwnerTo(_) | ast::AlterTableAction::Other { .. } => {
+            ast::AlterTableAction::DropConstraint { .. }
+            | ast::AlterTableAction::AddColumn { .. }
+            | ast::AlterTableAction::OwnerTo(_)
+            | ast::AlterTableAction::Other { .. } => {
                 self.relation(&a.name, AccessExclusive);
             }
         }
@@ -1239,6 +1308,11 @@ impl Required {
                         self.table(t, AccessExclusive);
                     }
                 }
+                BoundDdl::AlterTableAddColumn(x) => {
+                    if let AlterTarget::Found(t) = &x.target {
+                        self.table(t, AccessExclusive);
+                    }
+                }
                 BoundDdl::CreateTable(_)
                 | BoundDdl::CreateSequence(_)
                 | BoundDdl::Vacuum(_)
@@ -1579,8 +1653,10 @@ impl RelationResolver for SessionResolver {
             }),
             None => {
                 for entry in &self.search_path {
+                    // 明示された pg_catalog が先頭の存在するスキーマなら、作成先は pg_catalog
+                    // （権限エラー 42501 は解析が返す。PG と同じ）。
                     if entry == "pg_catalog" {
-                        continue;
+                        return Ok(schema::oids::NAMESPACE_PG_CATALOG);
                     }
                     if let Some(nsp) = self.db.catalog.namespace_oid(snap, entry)? {
                         return Ok(nsp);

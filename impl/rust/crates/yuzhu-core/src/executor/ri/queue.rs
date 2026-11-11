@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::keys::{NullClass, extract_key, images_equal, keys_equal, null_class};
-use super::rel::{FkPlan, RiEnv, RiRel};
+use super::rel::{FkPlan, RiRel};
 use crate::catalog::fk::{FkMatch, ForeignKeyDef};
 use crate::error::{Error, Result, sqlstate};
 use crate::executor::mem::{MemBudget, ROW_OVERHEAD, estimate_datum_bytes};
@@ -138,7 +138,7 @@ pub fn events_after_update(
 #[derive(Debug)]
 pub struct RiQueue {
     events: VecDeque<RiEvent>,
-    env: Arc<dyn RiEnv>,
+
     rels: HashMap<Oid, Arc<RiRel>>,
     plans: HashMap<Oid, Arc<FkPlan>>,
     locked: HashSet<(Oid, LockMode)>,
@@ -149,11 +149,16 @@ pub struct RiQueue {
     processed: u64,
 }
 
+impl Default for RiQueue {
+    fn default() -> Self {
+        RiQueue::new()
+    }
+}
+
 impl RiQueue {
-    pub fn new(env: Arc<dyn RiEnv>) -> RiQueue {
+    pub fn new() -> RiQueue {
         RiQueue {
             events: VecDeque::new(),
-            env,
             rels: HashMap::new(),
             plans: HashMap::new(),
             locked: HashSet::new(),
@@ -163,10 +168,6 @@ impl RiQueue {
             mem_charged: 0,
             processed: 0,
         }
-    }
-
-    pub fn env(&self) -> &Arc<dyn RiEnv> {
-        &self.env
     }
 
     pub fn is_empty(&self) -> bool {
@@ -294,19 +295,8 @@ fn too_many_events() -> Error {
 mod tests {
     use super::*;
     use crate::catalog::fk::{FkAction, FkEqOps};
-    use crate::txn::{CommandId, RegisteredSnapshot, Xid};
-    use crate::types::Tid;
 
-    #[derive(Debug)]
-    struct NoEnv;
-    impl RiEnv for NoEnv {
-        fn open_relation(&self, _oid: Oid) -> Result<RiRel> {
-            Err(Error::internal("unused"))
-        }
-        fn latest_snapshot(&self, _own: Option<Xid>, _curcid: CommandId) -> RegisteredSnapshot {
-            panic!("not used in queue tests")
-        }
-    }
+    use crate::types::Tid;
 
     fn fk(
         oid: u32,
@@ -452,7 +442,7 @@ mod tests {
     #[test]
     fn queue_charges_and_releases_memory() {
         let mem = MemBudget::new(1 << 20);
-        let mut q = RiQueue::new(Arc::new(NoEnv));
+        let mut q = RiQueue::new();
         let f = fk(1, 10, 20, &[1], &[1], FkMatch::Simple);
         let ev = RiEvent::CheckParent {
             fk: f,
@@ -476,7 +466,7 @@ mod tests {
     #[test]
     fn queue_memory_limit_is_53200() {
         let mem = MemBudget::new(10);
-        let mut q = RiQueue::new(Arc::new(NoEnv));
+        let mut q = RiQueue::new();
         let f = fk(1, 10, 20, &[1], &[1], FkMatch::Simple);
         let ev = RiEvent::CheckParent {
             fk: f,
@@ -491,7 +481,7 @@ mod tests {
     #[test]
     fn verified_cache_and_reset() {
         let mem = MemBudget::new(1 << 20);
-        let mut q = RiQueue::new(Arc::new(NoEnv));
+        let mut q = RiQueue::new();
         let fo = Oid::from(1u32);
         assert!(!q.is_verified(fo, &[i(1)]));
         q.mark_verified(fo, vec![i(1)]);
