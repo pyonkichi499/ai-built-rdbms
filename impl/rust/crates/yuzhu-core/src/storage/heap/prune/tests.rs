@@ -867,6 +867,7 @@ fn snap_of(own: u64) -> Snapshot {
         xip: vec![],
         curcid: 0,
         own_xid: Some(Xid(own)),
+        own_subs: Vec::new(),
     }
 }
 
@@ -1272,6 +1273,7 @@ fn read_snap() -> Snapshot {
         xip: vec![],
         curcid: 0,
         own_xid: None,
+        own_subs: Vec::new(),
     }
 }
 
@@ -1341,6 +1343,7 @@ fn pruning_waits_for_the_horizon_and_never_removes_what_a_snapshot_can_see() {
         xip: vec![],
         curcid: 0,
         own_xid: None,
+        own_subs: Vec::new(),
     };
     let n = i32::try_from(hw.tids.len()).unwrap();
     let all: Vec<i32> = (0..=n).collect();

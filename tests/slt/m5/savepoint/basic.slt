@@ -1,0 +1,364 @@
+# SAVEPOINT / RELEASE / ROLLBACK TO の基本（1 接続）
+
+statement ok
+DROP TABLE IF EXISTS savepoint_basic_t
+
+statement ok
+CREATE TABLE savepoint_basic_t (id int PRIMARY KEY, v text)
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (0, 'base')
+
+# --- ROLLBACK TO は INSERT / DELETE / UPDATE を取り消し、セーブポイントは残る ---
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (1, 'one')
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (2, 'two')
+
+statement ok
+DELETE FROM savepoint_basic_t WHERE id = 0
+
+statement ok
+UPDATE savepoint_basic_t SET v = 'ONE' WHERE id = 1
+
+query IT
+SELECT id, v FROM savepoint_basic_t ORDER BY id
+----
+1 ONE
+2 two
+
+statement ok
+ROLLBACK TO SAVEPOINT a
+
+query IT
+SELECT id, v FROM savepoint_basic_t ORDER BY id
+----
+0 base
+1 one
+
+# 同じセーブポイントにもう一度戻れる
+statement ok
+INSERT INTO savepoint_basic_t VALUES (3, 'three')
+
+statement ok
+ROLLBACK TO a
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (4, 'four')
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM savepoint_basic_t ORDER BY id
+----
+0 base
+1 one
+4 four
+
+# --- RELEASE は変更を残し、あとで外側に戻ると一緒に取り消される ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT outer_sp
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (10, 'ten')
+
+statement ok
+SAVEPOINT inner_sp
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (11, 'eleven')
+
+statement ok
+RELEASE SAVEPOINT inner_sp
+
+# 解放したセーブポイントには戻れない（3B001 で失敗状態になる）
+statement error (3B001)
+ROLLBACK TO inner_sp
+
+statement error (25P02)
+SELECT 1
+
+# 失敗状態でも外側のセーブポイントには戻れる
+statement ok
+ROLLBACK TO outer_sp
+
+query I
+SELECT count(*) FROM savepoint_basic_t WHERE id >= 10
+----
+0
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (12, 'twelve')
+
+statement ok
+RELEASE outer_sp
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM savepoint_basic_t WHERE id >= 10 ORDER BY id
+----
+12 twelve
+
+# --- RELEASE は入れ子の下のセーブポイントも一緒に解放する ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s1
+
+statement ok
+SAVEPOINT s2
+
+statement ok
+SAVEPOINT s3
+
+statement ok
+RELEASE s2
+
+statement error (3B001)
+ROLLBACK TO s3
+
+statement ok
+ROLLBACK
+
+# --- 同名のセーブポイントは内側が優先される ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT dup
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (20, 'a')
+
+statement ok
+SAVEPOINT dup
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (21, 'b')
+
+statement ok
+ROLLBACK TO dup
+
+query I
+SELECT id FROM savepoint_basic_t WHERE id >= 20 ORDER BY id
+----
+20
+
+statement ok
+RELEASE dup
+
+# 外側の dup がまだ残っている
+statement ok
+ROLLBACK TO dup
+
+query I
+SELECT count(*) FROM savepoint_basic_t WHERE id >= 20
+----
+0
+
+statement ok
+COMMIT
+
+# --- 失敗した文からの復帰 ---
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (30, 'x')
+
+statement ok
+SAVEPOINT before_dup
+
+statement error (23505)
+INSERT INTO savepoint_basic_t VALUES (30, 'dup')
+
+statement error (25P02)
+INSERT INTO savepoint_basic_t VALUES (31, 'y')
+
+statement ok
+ROLLBACK TO before_dup
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (31, 'y')
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM savepoint_basic_t WHERE id >= 30 ORDER BY id
+----
+30 x
+31 y
+
+# --- 一意制約: 取り消した行は重複とみなされず、解放した行は重複になる ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT u1
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (40, 'u')
+
+statement ok
+ROLLBACK TO u1
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (40, 'u again')
+
+statement ok
+SAVEPOINT u2
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (41, 'v')
+
+statement ok
+RELEASE u2
+
+statement error (23505)
+INSERT INTO savepoint_basic_t VALUES (41, 'v again')
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM savepoint_basic_t WHERE id >= 40
+----
+0
+
+# --- COMMIT / ROLLBACK は開いたセーブポイントをまとめて終わらせる ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT c1
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (50, 'c1')
+
+statement ok
+SAVEPOINT c2
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (51, 'c2')
+
+statement ok
+COMMIT
+
+query I
+SELECT id FROM savepoint_basic_t WHERE id >= 50 ORDER BY id
+----
+50
+51
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT r1
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (60, 'r1')
+
+statement ok
+SAVEPOINT r2
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (61, 'r2')
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM savepoint_basic_t WHERE id >= 60
+----
+0
+
+# 失敗状態の COMMIT は ROLLBACK になり、セーブポイントごと捨てる
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT f1
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (70, 'f1')
+
+statement error (22012)
+SELECT 1 / 0
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM savepoint_basic_t WHERE id >= 70
+----
+0
+
+# --- 何も書かないセーブポイント / 読み取り専用 ---
+statement ok
+BEGIN READ ONLY
+
+statement ok
+SAVEPOINT ro
+
+query I
+SELECT count(*) FROM savepoint_basic_t WHERE id = 0
+----
+1
+
+statement ok
+ROLLBACK TO ro
+
+statement ok
+RELEASE ro
+
+statement ok
+COMMIT
+
+# --- 同じ文の中で何度も戻る ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT loop_sp
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (80, 'a')
+
+statement ok
+ROLLBACK TO loop_sp
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (81, 'b')
+
+statement ok
+ROLLBACK TO loop_sp
+
+statement ok
+INSERT INTO savepoint_basic_t VALUES (82, 'c')
+
+statement ok
+COMMIT
+
+query I
+SELECT id FROM savepoint_basic_t WHERE id >= 80
+----
+82
+
+statement ok
+DROP TABLE savepoint_basic_t

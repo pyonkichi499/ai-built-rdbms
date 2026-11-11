@@ -1351,6 +1351,7 @@ mod tests {
                     xip: vec![],
                     curcid: 0,
                     own_xid: None,
+                    own_subs: Vec::new(),
                 },
                 0,
             ))

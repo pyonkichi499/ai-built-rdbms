@@ -66,18 +66,17 @@ note = "ported/skip.txt の SSI の spec も対象。PostgreSQL は SSI で受�
 
 [[kd]]
 id = "KD-4"
-kind = "unsupported"
-title = "SAVEPOINT はブロック内で 0A000、RELEASE / ROLLBACK TO は 3B001（M3 のまま）"
+kind = "diff"
+title = "SAVEPOINT は実装済み。ROLLBACK TO はリレーションロックを解放しない／親が取った行ロックを UPDATE / DELETE が上書きすると ROLLBACK TO で失う"
 chapter = "00-contracts"
 since = "M5"
 until = "M6"
 affects = [
   "isolation/ported/delete-abort-savept*",
-  "slt/m3/txn/savepoint_unsupported",
+  "isolation/ported/tuplelock-upgrade-no-deadlock",
 ]
-pattern = '^\s*(SAVEPOINT\s|RELEASE\s|ROLLBACK\s+(TRANSACTION\s+|WORK\s+)?TO\s)'
-questions = ["M5-Q1"]
-note = "入れ子のトランザクション（psycopg 3 の入れ子の transaction()、SQLAlchemy の begin_nested、Rails の入れ子）が使えない。ドライバの C4 の一部。M6 の先頭候補"
+questions = ["M5-SP-Q3", "M5-SP-Q4"]
+note = "サブトランザクションの中で取ったリレーションロックは、ROLLBACK TO でも最上位のトランザクションの終わりまで持つ（PostgreSQL は解放する）。親の取った行ロックの上で、サブトランザクションが UPDATE / DELETE し ROLLBACK TO すると、親の行ロックが外れる（MultiXact に更新者を入れない D6）。FOR SHARE / FOR UPDATE などのロック同士は保たれる。共有 slt と isolation の savepoint-* はこの差に触れない"
 
 [[kd]]
 id = "KD-5"

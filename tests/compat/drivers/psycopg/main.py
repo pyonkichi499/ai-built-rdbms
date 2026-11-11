@@ -388,12 +388,23 @@ def c10():
 
 
 # ---------------------------------------------------------------- KD
-@known_difference("C4-nested", "KD-4", ("0A000",))
+@scenario("C4-nested")
 def kd4():
-    with connect(autocommit=False) as conn:
-        with conn.transaction():
-            with conn.transaction():  # SAVEPOINT
-                conn.execute("select 1")
+    with connect() as conn:
+        reset_table(conn, "id int primary key")
+        try:
+            with conn.transaction():
+                conn.execute(f"insert into {TABLE} values (1)")
+                try:
+                    with conn.transaction():  # SAVEPOINT
+                        conn.execute(f"insert into {TABLE} values (2)")
+                        raise RuntimeError("undo")
+                except RuntimeError:
+                    pass  # ROLLBACK TO SAVEPOINT
+            assert conn.execute(f"select count(*) from {TABLE}").fetchone()[0] == 1
+        finally:
+            conn.execute(f"drop table if exists {TABLE}")
+    return "入れ子の transaction() = SAVEPOINT / ROLLBACK TO"
 
 
 @known_difference("C-copy", "XQ-6", ("0A000",))

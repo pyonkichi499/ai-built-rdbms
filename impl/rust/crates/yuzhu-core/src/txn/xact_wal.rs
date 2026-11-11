@@ -29,6 +29,8 @@ pub struct XactRecord {
     /// UNIX エポックからのマイクロ秒。
     pub time_us: i64,
     pub rels: Vec<RelFileLocator>,
+    /// このレコードと同じ状態で終わるサブトランザクションの XID（COMMIT ではコミットしたもの全部）。
+    pub subs: Vec<Xid>,
 }
 
 fn corrupt(what: &str) -> Error {
@@ -39,8 +41,13 @@ fn corrupt(what: &str) -> Error {
     .with_severity(Severity::Panic)
 }
 
-/// 1 レコードに載せられるリレーション数の上限（ヘッダ分の余裕を見る）。
-pub const MAX_RELS_PER_RECORD: usize = (MAX_RECORD_LEN - 256) / REL_LEN;
+/// 1 つのトランザクションが XID を持てるサブトランザクションの数の上限（COMMIT レコードに全部載せる）。
+pub const MAX_SUBXACTS_PER_RECORD: usize = 32_768;
+const SUB_LEN: usize = 8;
+
+/// 1 レコードに載せられるリレーション数の上限（ヘッダとサブトランザクション分の余裕を見る）。
+pub const MAX_RELS_PER_RECORD: usize =
+    (MAX_RECORD_LEN - 256 - SUB_LEN * MAX_SUBXACTS_PER_RECORD) / REL_LEN;
 
 impl XactRecord {
     /// `info` は `XACT_COMMIT` か `XACT_ABORT`。
@@ -51,14 +58,18 @@ impl XactRecord {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(FIXED_LEN + REL_LEN * self.rels.len());
+        let mut b =
+            Vec::with_capacity(FIXED_LEN + REL_LEN * self.rels.len() + SUB_LEN * self.subs.len());
         b.extend_from_slice(&self.time_us.to_le_bytes());
         b.extend_from_slice(&(self.rels.len() as u32).to_le_bytes());
-        b.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(&(self.subs.len() as u32).to_le_bytes());
         for r in &self.rels {
             b.extend_from_slice(&r.spc_oid.to_le_bytes());
             b.extend_from_slice(&r.db_oid.to_le_bytes());
             b.extend_from_slice(&r.rel_number.0.to_le_bytes());
+        }
+        for s in &self.subs {
+            b.extend_from_slice(&s.0.to_le_bytes());
         }
         b
     }
@@ -69,12 +80,14 @@ impl XactRecord {
         }
         let time_us = i64::from_le_bytes(b[0..8].try_into().unwrap_or([0; 8]));
         let nrels = u32::from_le_bytes(b[8..12].try_into().unwrap_or([0; 4])) as usize;
-        if nrels
+        let nsubs = u32::from_le_bytes(b[12..16].try_into().unwrap_or([0; 4])) as usize;
+        let expected = nrels
             .checked_mul(REL_LEN)
-            .and_then(|n| n.checked_add(FIXED_LEN))
-            != Some(b.len())
-        {
-            return Err(corrupt("length does not match nrels"));
+            .zip(nsubs.checked_mul(SUB_LEN))
+            .and_then(|(r, s)| r.checked_add(s))
+            .and_then(|n| n.checked_add(FIXED_LEN));
+        if expected != Some(b.len()) {
+            return Err(corrupt("length does not match nrels / nsubs"));
         }
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap_or([0; 4]));
         let rels = (0..nrels)
@@ -87,7 +100,17 @@ impl XactRecord {
                 }
             })
             .collect();
-        Ok(XactRecord { time_us, rels })
+        let subs = (0..nsubs)
+            .map(|i| {
+                let o = FIXED_LEN + nrels * REL_LEN + i * SUB_LEN;
+                Xid(u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8])))
+            })
+            .collect();
+        Ok(XactRecord {
+            time_us,
+            rels,
+            subs,
+        })
     }
 }
 
@@ -112,6 +135,9 @@ pub fn redo(ctx: &RedoCtx, rec: &DecodedRecord) -> Result<()> {
         Error::internal("REDO context does not hold the commit log").with_severity(Severity::Panic)
     })?;
     clog.set_status_redo(rec.xid, status)?;
+    for &sub in &body.subs {
+        clog.set_status_redo(sub, status)?;
+    }
     for &rel in &body.rels {
         ctx.pool
             .drop_relation_buffers(rel)
@@ -145,6 +171,7 @@ mod tests {
             let r = XactRecord {
                 time_us: 1_760_000_000_123_456,
                 rels,
+                subs: vec![],
             };
             let b = r.encode();
             assert_eq!(b.len(), 16 + 12 * r.rels.len());
@@ -157,6 +184,7 @@ mod tests {
         let b = XactRecord {
             time_us: 7,
             rels: vec![rel(16384)],
+            subs: vec![],
         }
         .encode();
         assert_eq!(&b[0..8], &7i64.to_le_bytes());
@@ -172,6 +200,7 @@ mod tests {
         let mut b = XactRecord {
             time_us: 0,
             rels: vec![rel(1)],
+            subs: vec![],
         }
         .encode();
         b.pop();
@@ -183,6 +212,7 @@ mod tests {
         let mut b = XactRecord {
             time_us: 0,
             rels: vec![],
+            subs: vec![],
         }
         .encode();
         b[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -244,7 +274,12 @@ mod redo_tests {
             rmgr: RmgrId::Xact,
             info,
             blocks: Vec::new(),
-            main: XactRecord { time_us: 1, rels }.encode(),
+            main: XactRecord {
+                time_us: 1,
+                rels,
+                subs: vec![],
+            }
+            .encode(),
         }
     }
 

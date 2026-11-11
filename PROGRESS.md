@@ -148,3 +148,9 @@ pgbench / psql / COPY のクライアント互換。設計は `spec/design/m4/`�
 - 準備済み文の鍵（カタログ世代など）が変わっていたら Bind / Describe / Execute が解析し直す（`check_fresh`）。`$n` の型と結果の列が変わっていたら 0A000 `cached plan must not change result type`。
 - 確認: isolation の既定の判定（`--blocking-detection pg`）が動く（`--protocol simple` / `extended` とも 26 件中 18 件 ok。残る 8 件は deadlock の ROLLBACK 順・FK・RETURNING・一意検査の待ち・ALTER ADD COLUMN・vacuum の TID で、`$n` とは無関係）。tokio-postgres 互換（`tests/compat/drivers/tokio-postgres`）の C2（バイナリ往復）は time・interval・text[] を除いて通る。
 - 未対応: SQL の `PREPARE` / `EXECUTE` / `DEALLOCATE` / `DISCARD` と `pg_prepared_statements`（XQ-5。`tests/slt/m5/extended/*.slt` と tokio-postgres の C3 が要る）、RETURNING（C2-infer）、time / interval 型、text[] などの配列型（`is_supported_type` が int4[] だけ）、uuid のテキスト入出力、COPY の Extended 経由（XQ-6）。
+## M5: SAVEPOINT（2026-11-11 JST）
+
+- `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` を実装した（0A000 をやめた）。サブトランザクションは自前の XID・clog・WAL（COMMIT レコードに `subs`、ROLLBACK TO は XACT ABORT をサブ XID で）を持ち、可視性・行ロック（MultiXact）・DDL のファイル・SET / SET LOCAL・失敗ブロックからの復帰まで PG 17 と揃えた。設計は `spec/design/m5/11-savepoint.md`、判断は QUESTIONS.md の M5-SP-Q1〜Q10。
+- 試験: `tests/slt/m5/savepoint/*`（pg / yuzhu とも通過）、`tests/isolation/specs/savepoint-wait.spec`（yuzhu は `--blocking-detection timeout`。負荷が高いと 1 回だけ揺れたことがある）、`tests/restart/m5/10-*`（restart / crash）と `11-*`（crash）、crash_sim の `savepoint_bank`。
+- 既知の差（KD-4）: ROLLBACK TO はリレーションロックを解放しない／親の行ロックを UPDATE / DELETE が上書きして戻すとロックが外れる。
+- 未了: FK との組み合わせの slt（FK DDL 待ち）、一意検査の待ちの isolation（未配線）、`--protocol extended` での確認。

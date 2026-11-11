@@ -104,6 +104,89 @@ impl Session {
             .release_all(BackendId(self.id), LockScope::Transaction);
     }
 
+    // ----- SAVEPOINT / RELEASE / ROLLBACK TO ---------------------------------
+
+    /// `SAVEPOINT name`: opens a subtransaction level. It takes an XID only on
+    /// its first write. Names may repeat; the innermost one wins.
+    pub(super) fn savepoint(&mut self, name: &str) {
+        self.txn.subs.push(SubXact {
+            name: name.to_owned(),
+            xid: None,
+            merged: Vec::new(),
+            creates_mark: self.txn.pending_creates.len(),
+            unlinks_mark: self.txn.pending_unlinks.len(),
+            settings: self.settings.mark(),
+        });
+    }
+
+    /// `RELEASE [SAVEPOINT] name`: the level and everything nested in it are
+    /// merged into the enclosing level. Their XIDs stay running (they commit
+    /// with the top-level transaction) and their rows stay own rows; a later
+    /// rollback of the enclosing level ends them too.
+    pub(super) fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        let Some(idx) = self.txn.find_savepoint(name) else {
+            return Err(no_such_savepoint(name));
+        };
+        let released = self.txn.subs.split_off(idx);
+        if let Some(parent) = self.txn.subs.last_mut() {
+            parent
+                .merged
+                .extend(released.iter().flat_map(SubXact::all_xids));
+        }
+        Ok(())
+    }
+
+    /// `ROLLBACK [TO] SAVEPOINT name`: undoes everything done since the
+    /// savepoint. The level and the ones nested in it end (their XIDs are
+    /// marked aborted, files created in them are removed, files dropped in
+    /// them are kept, the parameters go back), and the savepoint is opened
+    /// again. A failed block becomes usable again.
+    pub(super) fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        let Some(idx) = self.txn.find_savepoint(name) else {
+            return Err(no_such_savepoint(name));
+        };
+        let xids: Vec<Xid> = self.txn.subs[idx..]
+            .iter()
+            .flat_map(SubXact::all_xids)
+            .collect();
+        // Levels released into a level that is rolled back keep their XID lock
+        // until the end of the transaction (as PostgreSQL does).
+        let released: Vec<Xid> = self.txn.subs[idx..]
+            .iter()
+            .flat_map(|s| s.merged.iter().copied())
+            .collect();
+        let creates_mark = self.txn.subs[idx].creates_mark;
+        let unlinks_mark = self.txn.subs[idx].unlinks_mark;
+        let created = if creates_mark < self.txn.pending_creates.len() {
+            self.txn.pending_creates.split_off(creates_mark)
+        } else {
+            Vec::new()
+        };
+        self.txn.pending_unlinks.truncate(unlinks_mark);
+        self.txn.subs.truncate(idx + 1);
+        let level = &mut self.txn.subs[idx];
+        level.xid = None;
+        level.merged.clear();
+        let mark = level.settings.clone();
+        self.settings.restore(&mark);
+        if let Some(cluster) = self.cluster.as_ref() {
+            if let Err(e) =
+                cluster
+                    .txn_manager()
+                    .abort_subs(BackendId(self.id), &xids, &released, &created)
+            {
+                warn(&format!("could not record the rollback: {}", e.message));
+                cluster.poison();
+                return Err(e);
+            }
+            if !created.is_empty() {
+                Self::unlink_files(cluster, &created);
+            }
+        }
+        self.state = TxState::Block;
+        Ok(())
+    }
+
     /// Removes relation files under the exclusive storage barrier. The wait
     /// is never blocking: while another session runs a statement the files
     /// stay queued and the next statement end (of any session) retries.
@@ -182,26 +265,29 @@ impl Session {
             TransactionKind::Rollback | TransactionKind::Abort => {
                 self.end_transaction(false, t.chain, out)
             }
-            // Sub-transactions do not exist yet; the errors follow
-            // PostgreSQL's order (`m3.md` §6.11.3). A failed block never
-            // gets here for SAVEPOINT / RELEASE (25P02 comes first).
-            TransactionKind::Savepoint(_) => {
+            // The errors follow PostgreSQL's order (`m3.md` §6.11.3). A failed
+            // block never gets here for SAVEPOINT / RELEASE (25P02 comes
+            // first); ROLLBACK TO is the way out of it.
+            TransactionKind::Savepoint(name) => {
                 if self.state == TxState::Block {
-                    Err(Error::not_supported("SAVEPOINT is not supported yet"))
+                    self.savepoint(name);
+                    Ok("SAVEPOINT".into())
                 } else {
                     Err(not_in_block("SAVEPOINT"))
                 }
             }
             TransactionKind::Release(name) => {
                 if self.state == TxState::Block {
-                    Err(no_such_savepoint(name))
+                    self.release_savepoint(name)?;
+                    Ok("RELEASE".into())
                 } else {
                     Err(not_in_block("RELEASE SAVEPOINT"))
                 }
             }
             TransactionKind::RollbackTo(name) => {
                 if matches!(self.state, TxState::Block | TxState::Failed) {
-                    Err(no_such_savepoint(name))
+                    self.rollback_to_savepoint(name)?;
+                    Ok("ROLLBACK".into())
                 } else {
                     Err(not_in_block("ROLLBACK TO SAVEPOINT"))
                 }

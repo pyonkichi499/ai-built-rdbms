@@ -992,6 +992,12 @@ mod tests {
     }
 
     #[test]
+    fn savepoint_bank_every_crash_point() {
+        sweep("savepoint_bank", ModeSpec::Drop, 1);
+        sweep("savepoint_bank", ModeSpec::Keep, 2);
+    }
+
+    #[test]
     fn hot_update_every_crash_point() {
         sweep("hot_update", ModeSpec::Drop, 1);
         sweep("hot_update", ModeSpec::Keep, 2);

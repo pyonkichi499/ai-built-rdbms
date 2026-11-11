@@ -1,0 +1,48 @@
+# フェーズ 2: RELEASE した分と外側の分だけが残っている。
+
+query IT
+SELECT id, v FROM crm5_10_t ORDER BY id
+----
+1 top
+2 released
+3 released-inner
+5 kept
+10 after-ckpt
+12 after-ckpt-2
+100 base
+101 base-updated
+102 base
+
+query I
+SELECT count(*) FROM pg_class WHERE relname IN ('crm5_10_gone', 'crm5_10_gone2')
+----
+0
+
+query I
+SELECT count(*) FROM crm5_10_kept
+----
+1
+
+# 取り消した行の主キーはまた使える（待たされず、23505 にもならない）
+statement ok
+INSERT INTO crm5_10_t VALUES (4, 'again'), (11, 'again'), (20, 'again'), (21, 'again')
+
+# 残った行の主キーは重複になる
+statement error (23505)
+INSERT INTO crm5_10_t VALUES (2, 'dup')
+
+statement error (23505)
+INSERT INTO crm5_10_t VALUES (12, 'dup')
+
+# 取り消した表の名前をもう一度使える
+statement ok
+CREATE TABLE crm5_10_gone (id int)
+
+statement ok
+DROP TABLE crm5_10_gone
+
+statement ok
+DROP TABLE crm5_10_kept
+
+statement ok
+DROP TABLE crm5_10_t

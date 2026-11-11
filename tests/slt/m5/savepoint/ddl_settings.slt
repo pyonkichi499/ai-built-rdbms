@@ -1,0 +1,341 @@
+# SAVEPOINT とカタログ変更（DDL）、パラメータ（SET / SET LOCAL）、シーケンス、TRUNCATE
+
+statement ok
+DROP TABLE IF EXISTS savepoint_ddl_settings_keep
+
+statement ok
+DROP TABLE IF EXISTS savepoint_ddl_settings_new
+
+statement ok
+DROP SEQUENCE IF EXISTS savepoint_ddl_settings_seq
+
+statement ok
+CREATE TABLE savepoint_ddl_settings_keep (id int PRIMARY KEY, v int)
+
+statement ok
+INSERT INTO savepoint_ddl_settings_keep VALUES (1, 10), (2, 20)
+
+# --- セーブポイントの中で作った表は戻ると消え、同じ名前でもう一度作れる ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT a
+
+statement ok
+CREATE TABLE savepoint_ddl_settings_new (id int)
+
+statement ok
+INSERT INTO savepoint_ddl_settings_new VALUES (1)
+
+query I
+SELECT count(*) FROM savepoint_ddl_settings_new
+----
+1
+
+statement ok
+ROLLBACK TO a
+
+statement error (42P01)
+SELECT * FROM savepoint_ddl_settings_new
+
+statement ok
+ROLLBACK TO a
+
+statement ok
+CREATE TABLE savepoint_ddl_settings_new (id int, name text)
+
+statement ok
+INSERT INTO savepoint_ddl_settings_new VALUES (7, 'seven')
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, name FROM savepoint_ddl_settings_new
+----
+7 seven
+
+# --- セーブポイントの中の DROP TABLE は戻ると元に戻る ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT d
+
+statement ok
+DROP TABLE savepoint_ddl_settings_keep
+
+statement error (42P01)
+SELECT * FROM savepoint_ddl_settings_keep
+
+statement ok
+ROLLBACK TO d
+
+query II
+SELECT id, v FROM savepoint_ddl_settings_keep ORDER BY id
+----
+1 10
+2 20
+
+statement ok
+INSERT INTO savepoint_ddl_settings_keep VALUES (3, 30)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM savepoint_ddl_settings_keep
+----
+3
+
+# --- DROP を解放して外側で戻すと元に戻る ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT outer_sp
+
+statement ok
+SAVEPOINT inner_sp
+
+statement ok
+DROP TABLE savepoint_ddl_settings_new
+
+statement ok
+RELEASE inner_sp
+
+statement ok
+ROLLBACK TO outer_sp
+
+query I
+SELECT count(*) FROM savepoint_ddl_settings_new
+----
+1
+
+statement ok
+COMMIT
+
+# --- CREATE INDEX / 制約の追加も取り消される ---
+statement ok
+DROP INDEX IF EXISTS savepoint_ddl_settings_new_idx
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT i
+
+statement ok
+CREATE INDEX savepoint_ddl_settings_new_idx ON savepoint_ddl_settings_new (id)
+
+statement ok
+ROLLBACK TO i
+
+statement ok
+CREATE INDEX savepoint_ddl_settings_new_idx ON savepoint_ddl_settings_new (id)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM pg_class WHERE relname = 'savepoint_ddl_settings_new_idx'
+----
+1
+
+# --- TRUNCATE は戻ると元のデータに戻る ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT t
+
+statement ok
+TRUNCATE savepoint_ddl_settings_keep
+
+query I
+SELECT count(*) FROM savepoint_ddl_settings_keep
+----
+0
+
+statement ok
+INSERT INTO savepoint_ddl_settings_keep VALUES (99, 990)
+
+statement ok
+ROLLBACK TO t
+
+query I
+SELECT count(*) FROM savepoint_ddl_settings_keep
+----
+3
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM savepoint_ddl_settings_keep
+----
+3
+
+# --- SET は戻ると元の値、RELEASE すると残る。SET LOCAL も戻る ---
+statement ok
+SET application_name = 'sp_outer'
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT p
+
+statement ok
+SET application_name = 'sp_inner'
+
+statement ok
+SET LOCAL work_mem = '9MB'
+
+query T
+SHOW application_name
+----
+sp_inner
+
+statement ok
+ROLLBACK TO p
+
+query T
+SHOW application_name
+----
+sp_outer
+
+query T
+SHOW work_mem
+----
+4MB
+
+statement ok
+SET application_name = 'sp_inner2'
+
+statement ok
+SET LOCAL work_mem = '10MB'
+
+statement ok
+RELEASE p
+
+query T
+SHOW application_name
+----
+sp_inner2
+
+query T
+SHOW work_mem
+----
+10MB
+
+statement ok
+COMMIT
+
+query T
+SHOW application_name
+----
+sp_inner2
+
+query T
+SHOW work_mem
+----
+4MB
+
+# 外側のトランザクションごとのロールバックでは、解放した SET も戻る
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT p2
+
+statement ok
+SET application_name = 'sp_gone'
+
+statement ok
+RELEASE p2
+
+statement ok
+ROLLBACK
+
+query T
+SHOW application_name
+----
+sp_inner2
+
+statement ok
+RESET application_name
+
+# --- シーケンスの値は戻らない ---
+statement ok
+CREATE SEQUENCE savepoint_ddl_settings_seq
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT q
+
+query I
+SELECT nextval('savepoint_ddl_settings_seq')
+----
+1
+
+query I
+SELECT nextval('savepoint_ddl_settings_seq')
+----
+2
+
+statement ok
+ROLLBACK TO q
+
+query I
+SELECT nextval('savepoint_ddl_settings_seq')
+----
+3
+
+statement ok
+COMMIT
+
+# --- SERIAL 列の DEFAULT も戻らない（行だけが消える） ---
+statement ok
+DROP TABLE IF EXISTS savepoint_ddl_settings_serial
+
+statement ok
+CREATE TABLE savepoint_ddl_settings_serial (id serial PRIMARY KEY, v int)
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement ok
+INSERT INTO savepoint_ddl_settings_serial (v) VALUES (1), (2)
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+INSERT INTO savepoint_ddl_settings_serial (v) VALUES (3)
+
+statement ok
+COMMIT
+
+query II
+SELECT id, v FROM savepoint_ddl_settings_serial
+----
+3 3
+
+statement ok
+DROP TABLE savepoint_ddl_settings_serial
+
+statement ok
+DROP SEQUENCE savepoint_ddl_settings_seq
+
+statement ok
+DROP TABLE savepoint_ddl_settings_new
+
+statement ok
+DROP TABLE savepoint_ddl_settings_keep

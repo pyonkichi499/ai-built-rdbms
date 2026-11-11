@@ -292,7 +292,7 @@ public class Main {
                 return "commit / rollback / RR";
             }
         });
-        knownDifference("C4-savepoint", "KD-4", Set.of("0A000"), () -> {
+        scenario("C4-savepoint", () -> {
             try (Connection c = connect()) {
                 resetTable(c, T + "_4s", "id int4 primary key");
                 try {

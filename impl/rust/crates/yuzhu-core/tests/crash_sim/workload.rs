@@ -17,8 +17,14 @@ use yuzhu_core::{Cluster, Session, StartupParams};
 use crate::model::{DdlOp, Model, Op, Row, SeqOp, Table, Tables, TxnLog};
 
 /// 実装済みのワークロード名。
-pub(crate) const WORKLOAD_NAMES: &[&str] =
-    &["bank", "applog", "hot_update", "ddl_plain", "small_pool"];
+pub(crate) const WORKLOAD_NAMES: &[&str] = &[
+    "bank",
+    "applog",
+    "hot_update",
+    "ddl_plain",
+    "small_pool",
+    "savepoint_bank",
+];
 
 /// M4 のワークロード 6〜8（11 §3.6.1）。
 pub(crate) const M4_WORKLOAD_NAMES: &[&str] = &["indexed_table", "sequences", "ddl_mix"];
@@ -178,6 +184,8 @@ pub(crate) struct Run {
     pub(crate) unknown: Vec<TxnLog>,
     sessions: Vec<Option<Session>>,
     pending: Vec<Option<TxnLog>>,
+    /// 開いている SAVEPOINT の名前と、そのときの `pending` の操作数。
+    sp_marks: Vec<(String, usize)>,
     /// W 以外のセッションで開いたままのトランザクション（`rollback_open` が閉じる）。
     extra_open: [bool; 3],
     arm: Arm,
@@ -226,6 +234,7 @@ impl Run {
             unknown: Vec::new(),
             sessions: vec![None, None, None],
             pending: vec![None, None, None],
+            sp_marks: Vec::new(),
             extra_open: [false; 3],
             arm,
             stmts: 0,
@@ -434,8 +443,45 @@ impl Run {
         Ok(())
     }
 
+    /// SAVEPOINT。以降の操作は ROLLBACK TO で記録から外せる。
+    pub(crate) fn savepoint(&mut self, name: &str) -> Step {
+        self.exec(W, &format!("SAVEPOINT {name}"))?;
+        let n = self.pending[W]
+            .as_ref()
+            .expect("savepoint outside a transaction")
+            .ops
+            .len();
+        self.sp_marks.push((name.into(), n));
+        Ok(())
+    }
+
+    /// RELEASE。操作はそのまま外側に残る。
+    pub(crate) fn release(&mut self, name: &str) -> Step {
+        self.exec(W, &format!("RELEASE {name}"))?;
+        if let Some(i) = self.sp_marks.iter().rposition(|(n, _)| n == name) {
+            self.sp_marks.truncate(i);
+        }
+        Ok(())
+    }
+
+    /// ROLLBACK TO。そのセーブポイント以降の操作を記録から外す（セーブポイントは残る）。
+    pub(crate) fn rollback_to(&mut self, name: &str) -> Step {
+        self.exec(W, &format!("ROLLBACK TO {name}"))?;
+        if let Some(i) = self.sp_marks.iter().rposition(|(n, _)| n == name) {
+            let mark = self.sp_marks[i].1;
+            self.sp_marks.truncate(i + 1);
+            self.pending[W]
+                .as_mut()
+                .expect("open transaction")
+                .ops
+                .truncate(mark);
+        }
+        Ok(())
+    }
+
     /// COMMIT。`Ok` で戻れば確定、そうでなければ不明。
     pub(crate) fn commit(&mut self) -> Step {
+        self.sp_marks.clear();
         let log = self.pending[W]
             .take()
             .expect("commit outside a transaction");
@@ -459,6 +505,7 @@ impl Run {
     }
 
     pub(crate) fn rollback(&mut self) -> Step {
+        self.sp_marks.clear();
         self.pending[W]
             .take()
             .expect("rollback outside a transaction");
@@ -613,6 +660,13 @@ pub(crate) fn all() -> Vec<Workload> {
             check: no_check,
         },
         Workload {
+            name: "savepoint_bank",
+            nframes: 16,
+            checkpoint_every: 7,
+            run: savepoint_bank,
+            check: bank_check,
+        },
+        Workload {
             name: "indexed_table",
             nframes: 24,
             checkpoint_every: 9,
@@ -716,6 +770,72 @@ fn bank(run: &mut Run, rng: &mut Rng, round: u32, ntx: u32) -> Step {
                     row,
                 },
             )?;
+        }
+        if i == ntx {
+            // クラッシュの時に実行中のままにする。
+            break;
+        }
+        if rng.chance(30) {
+            run.rollback()?;
+        } else {
+            run.commit()?;
+        }
+        if i % 3 == 0 {
+            let rows = run.query("SELECT c1 FROM acct")?;
+            let total: i64 = rows.iter().map(|r| r[0].parse::<i64>().unwrap_or(0)).sum();
+            if total != ACCOUNTS * INITIAL_BALANCE {
+                return Err(Stop::Bug(format!(
+                    "a reader saw a partial transfer: total {total}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// (1b) 銀行振込をセーブポイントで組み立てる。出金は RELEASE する入れ子、入金は一度 ROLLBACK TO で
+/// 取り消した偽の入金のあとにやり直す。合計が常に 10000 であることが、RELEASE したサブトランザクションの
+/// コミットと ROLLBACK TO したものの取り消しが（クラッシュをまたいでも）正しいことを確かめる。
+fn savepoint_bank(run: &mut Run, rng: &mut Rng, round: u32, ntx: u32) -> Step {
+    if !run.model.tables.contains_key("acct") {
+        run.begin("spbank-setup")?;
+        run.create_table("acct", &["int", "int", "text"])?;
+        for k in 0..ACCOUNTS {
+            run.insert("acct", k, vec![INITIAL_BALANCE.to_string(), pad(k, 120)])?;
+        }
+        run.commit()?;
+    }
+    let upd = |run: &mut Run, k: i64, delta: i64| -> Step {
+        let mut row = run.model_row("acct", k);
+        let bal: i64 = row[0].parse().expect("balance");
+        row[0] = (bal + delta).to_string();
+        run.write(
+            &format!("UPDATE acct SET c1 = c1 + {delta} WHERE k = {k}"),
+            Op::Update {
+                table: "acct".into(),
+                key: k,
+                row,
+            },
+        )
+    };
+    for i in 0..=ntx {
+        let a = i64::try_from(rng.below(10)).unwrap_or(0);
+        let b = (a + 1 + i64::try_from(rng.below(9)).unwrap_or(0)) % ACCOUNTS;
+        let amount = 1 + i64::try_from(rng.below(50)).unwrap_or(0);
+        run.begin(&format!("spbank-{round}-{i}"))?;
+        run.savepoint("sp_all")?;
+        run.savepoint("w")?;
+        upd(run, a, -amount)?;
+        run.release("w")?;
+        run.savepoint("bogus")?;
+        upd(run, b, amount * 7)?;
+        run.rollback_to("bogus")?;
+        run.savepoint("d")?;
+        upd(run, b, amount)?;
+        run.release("d")?;
+        if rng.chance(25) {
+            // 全部を取り消し、やり直さない（振込なし）。
+            run.rollback_to("sp_all")?;
         }
         if i == ntx {
             // クラッシュの時に実行中のままにする。

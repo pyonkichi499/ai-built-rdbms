@@ -1,0 +1,132 @@
+# フェーズ 1: SAVEPOINT / RELEASE / ROLLBACK TO を使うトランザクションをコミットする（チェックポイントの前後）。
+# 再起動（またはクラッシュ）のあと、RELEASE した分と外側の分だけが残り、ROLLBACK TO した分と
+# その中で作った表は無かったことになる。
+
+statement ok
+DROP TABLE IF EXISTS crm5_10_t
+
+statement ok
+CREATE TABLE crm5_10_t (id int PRIMARY KEY, v text)
+
+statement count 3
+INSERT INTO crm5_10_t VALUES (100, 'base'), (101, 'base'), (102, 'base')
+
+# --- チェックポイントの前のトランザクション ---
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO crm5_10_t VALUES (1, 'top')
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO crm5_10_t VALUES (2, 'released')
+
+statement ok
+SAVEPOINT b
+
+statement ok
+INSERT INTO crm5_10_t VALUES (3, 'released-inner')
+
+statement ok
+RELEASE a
+
+statement ok
+SAVEPOINT c
+
+statement ok
+INSERT INTO crm5_10_t VALUES (4, 'rolled-back')
+
+statement ok
+UPDATE crm5_10_t SET v = 'updated-then-undone' WHERE id = 2
+
+statement ok
+DELETE FROM crm5_10_t WHERE id = 100
+
+statement ok
+CREATE TABLE crm5_10_gone (id int)
+
+statement ok
+INSERT INTO crm5_10_gone VALUES (1)
+
+statement ok
+ROLLBACK TO c
+
+statement ok
+SAVEPOINT d
+
+statement ok
+INSERT INTO crm5_10_t VALUES (5, 'kept')
+
+statement ok
+UPDATE crm5_10_t SET v = 'base-updated' WHERE id = 101
+
+statement ok
+COMMIT
+
+statement ok
+CHECKPOINT
+
+# --- チェックポイントのあとのトランザクション（REDO で復元される） ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT e
+
+statement ok
+INSERT INTO crm5_10_t VALUES (10, 'after-ckpt')
+
+statement ok
+SAVEPOINT f
+
+statement ok
+INSERT INTO crm5_10_t VALUES (11, 'after-ckpt-rolled-back')
+
+statement ok
+ROLLBACK TO f
+
+statement ok
+INSERT INTO crm5_10_t VALUES (12, 'after-ckpt-2')
+
+statement ok
+CREATE TABLE crm5_10_kept (id int)
+
+statement ok
+SAVEPOINT g
+
+statement ok
+CREATE TABLE crm5_10_gone2 (id int)
+
+statement ok
+ROLLBACK TO g
+
+statement ok
+INSERT INTO crm5_10_kept VALUES (7)
+
+statement ok
+COMMIT
+
+# --- ロールバックしたトランザクション（サブトランザクションごと消える） ---
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT r
+
+statement ok
+INSERT INTO crm5_10_t VALUES (20, 'rolled-back-txn')
+
+statement ok
+SAVEPOINT r2
+
+statement ok
+INSERT INTO crm5_10_t VALUES (21, 'rolled-back-txn-inner')
+
+statement ok
+RELEASE r2
+
+statement ok
+ROLLBACK

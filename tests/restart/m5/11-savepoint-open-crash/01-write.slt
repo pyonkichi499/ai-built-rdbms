@@ -1,0 +1,104 @@
+# フェーズ 1: サブトランザクションを開いたまま（書き込みも、解放も、ROLLBACK TO もした状態で）kill -9 される。
+# 別の接続でコミット済みの分だけが、クラッシュリカバリのあとに残る。
+
+statement ok
+DROP TABLE IF EXISTS crm5_11_t
+
+statement ok
+CREATE TABLE crm5_11_t (id int PRIMARY KEY, v text)
+
+statement count 2
+INSERT INTO crm5_11_t VALUES (1, 'committed'), (2, 'committed')
+
+# 1 本目: 外側が未コミットのまま、解放したサブトランザクションと開いたままのものを持つ
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO crm5_11_t VALUES (10, 'open')
+
+statement ok
+SAVEPOINT a
+
+statement ok
+INSERT INTO crm5_11_t VALUES (11, 'open-released')
+
+statement ok
+UPDATE crm5_11_t SET v = 'open-updated' WHERE id = 1
+
+statement ok
+RELEASE a
+
+statement ok
+SAVEPOINT b
+
+statement ok
+INSERT INTO crm5_11_t VALUES (12, 'open-inner')
+
+statement ok
+SAVEPOINT c
+
+statement ok
+DELETE FROM crm5_11_t WHERE id = 2
+
+# 2 本目: 別の接続。サブトランザクションの中でコミットし、チェックポイントの後でも未コミットの分を持つ
+connection other
+statement ok
+BEGIN
+
+connection other
+statement ok
+SAVEPOINT x
+
+connection other
+statement ok
+INSERT INTO crm5_11_t VALUES (20, 'other-open')
+
+connection other
+statement ok
+CHECKPOINT
+
+connection other
+statement ok
+SAVEPOINT y
+
+connection other
+statement ok
+INSERT INTO crm5_11_t VALUES (21, 'other-open-2')
+
+# 3 本目: コミット済み（サブトランザクションつき）
+connection third
+statement ok
+BEGIN
+
+connection third
+statement ok
+SAVEPOINT z
+
+connection third
+statement ok
+INSERT INTO crm5_11_t VALUES (30, 'third-committed')
+
+connection third
+statement ok
+RELEASE z
+
+connection third
+statement ok
+SAVEPOINT w
+
+connection third
+statement ok
+INSERT INTO crm5_11_t VALUES (31, 'third-rolled-back')
+
+connection third
+statement ok
+ROLLBACK TO w
+
+connection third
+statement ok
+INSERT INTO crm5_11_t VALUES (32, 'third-after')
+
+connection third
+statement ok
+COMMIT

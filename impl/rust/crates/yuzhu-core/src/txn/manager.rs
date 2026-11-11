@@ -20,16 +20,17 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::clog::{Clog, XidStatus};
-use super::lock::{LockManager, LockScope};
+use super::lock::{LockManager, LockMode, LockScope, LockTag};
 use super::multixact::MultiXactTable;
 use super::proc_array::ProcArray;
 use super::snapshot::RegisteredSnapshot;
-use super::xact_wal::{XACT_ABORT, XACT_COMMIT, XactRecord};
+use super::xact_wal::{MAX_SUBXACTS_PER_RECORD, XACT_ABORT, XACT_COMMIT, XactRecord};
 use super::{CommandId, FIRST_COMMAND_ID, IsolationLevel, Snapshot, Xid};
 use crate::backend::BackendId;
 use crate::control::ControlFileHandle;
 use crate::debug_knobs::DebugKnobs;
 use crate::error::{Error, Result, Severity, sqlstate};
+use crate::settings::SettingsMark;
 use crate::storage::WriteCtx;
 use crate::storage::buffer::track;
 use crate::storage::smgr::RelFileLocator;
@@ -120,6 +121,85 @@ impl TxnManager {
         ))
     }
 
+    /// Assigns an XID to a subtransaction of the running top-level
+    /// transaction `top` (SAVEPOINT, on the first write inside it). The XID
+    /// lock is registered for `backend` like a top-level XID's.
+    pub fn assign_sub_xid(
+        self: &Arc<Self>,
+        backend: BackendId,
+        top: Xid,
+    ) -> Result<(Xid, XidGuard)> {
+        if self.procs.live_subs(top).len() >= MAX_SUBXACTS_PER_RECORD {
+            return Err(Error::new(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "too many subtransactions in one transaction",
+            ));
+        }
+        let xid = self
+            .procs
+            .assign_sub(backend, top, &self.locks, &self.clog, &self.control)?;
+        Ok((
+            xid,
+            XidGuard {
+                mgr: Arc::clone(self),
+                backend,
+                xid,
+            },
+        ))
+    }
+
+    /// Rolls back subtransactions (ROLLBACK TO SAVEPOINT) of the top-level
+    /// transaction held by `backend`. `subs` are the XIDs to end; `created`
+    /// are the files created inside them (removed by the caller afterwards).
+    /// One ABORT record per XID (the files go into the first, and the WAL is
+    /// flushed only then, as for a top-level abort), then the clog and the
+    /// running list inside `P`, then the XID locks of the subtransactions are
+    /// released so that waiters see the end. The XIDs in `keep_lock` (levels
+    /// that were released into a rolled back one) keep their XID lock until the
+    /// top-level transaction ends, as in PostgreSQL: a waiter on them goes on
+    /// waiting for the whole transaction. Every failure is `Severity::Panic`.
+    pub fn abort_subs(
+        &self,
+        backend: BackendId,
+        subs: &[Xid],
+        keep_lock: &[Xid],
+        created: &[RelFileLocator],
+    ) -> Result<()> {
+        if subs.is_empty() {
+            return Ok(());
+        }
+        {
+            let _gate = ReadGate::acquire(&self.commit_gate)?;
+            let mut last_end = None;
+            for (i, sub) in subs.iter().enumerate() {
+                let record = XactRecord {
+                    time_us: now_us(),
+                    rels: if i == 0 { created.to_vec() } else { Vec::new() },
+                    subs: Vec::new(),
+                };
+                let ins = self
+                    .wal
+                    .insert(record.builder(XACT_ABORT, *sub))
+                    .map_err(panic_err)?;
+                last_end = Some(ins.end);
+            }
+            if let (false, Some(end)) = (created.is_empty(), last_end) {
+                self.wal.flush(end).map_err(panic_err)?;
+            }
+            for sub in subs {
+                self.procs.finish(*sub, XidStatus::Aborted, &self.clog)?;
+            }
+        }
+        for sub in subs {
+            self.multixact.on_xact_end(*sub);
+            if !keep_lock.contains(sub) {
+                self.locks
+                    .release(backend, LockTag::TransactionId(*sub), LockMode::Exclusive);
+            }
+        }
+        Ok(())
+    }
+
     /// A snapshot registered in the `ProcArray`; the registration ends when
     /// the result is dropped (LK-D8).
     pub fn take_snapshot(
@@ -167,6 +247,8 @@ impl TxnManager {
     }
 
     fn finish(&self, xid: Xid, status: XidStatus, rels: &[RelFileLocator]) -> Result<()> {
+        // The live subtransactions end with the top-level transaction.
+        let subs = self.procs.live_subs(xid);
         if !self.procs.is_in_progress(xid) {
             return Err(Error::internal(format!(
                 "transaction {} is not running, cannot mark it {status:?}",
@@ -189,6 +271,9 @@ impl TxnManager {
             let record = XactRecord {
                 time_us: now_us(),
                 rels: rels.to_vec(),
+                // Only a COMMIT record lists the subtransactions: an XID that
+                // is not marked committed is aborted (also after a crash).
+                subs: if committing { subs.clone() } else { Vec::new() },
             };
             let ins = self
                 .wal
@@ -205,6 +290,9 @@ impl TxnManager {
             self.procs.finish(xid, status, &self.clog)?;
         }
         self.multixact.on_xact_end(xid);
+        for s in subs {
+            self.multixact.on_xact_end(s);
+        }
         Ok(())
     }
 
@@ -410,12 +498,16 @@ impl Drop for XidGuard {
         if !self.mgr.procs.is_in_progress(self.xid) {
             return;
         }
+        let subs = self.mgr.procs.live_subs(self.xid);
         // Memory only; a failure (poisoned lock) leaves nothing more to do.
         let _ = self
             .mgr
             .procs
             .finish(self.xid, XidStatus::Aborted, &self.mgr.clog);
         self.mgr.multixact.on_xact_end(self.xid);
+        for s in subs {
+            self.mgr.multixact.on_xact_end(s);
+        }
         self.mgr
             .locks
             .release_all(self.backend, LockScope::Transaction);
@@ -429,6 +521,31 @@ impl Drop for XidGuard {
 #[allow(clippy::print_stderr)]
 fn warn(msg: &str) {
     eprintln!("WARNING:  {msg}");
+}
+
+/// One open SAVEPOINT level (a subtransaction). The XID is assigned on the
+/// first write inside it.
+#[derive(Debug, Default)]
+pub struct SubXact {
+    pub name: String,
+    /// The subtransaction's own XID, once it wrote.
+    pub xid: Option<Xid>,
+    /// XIDs of the levels released (RELEASE) into this one: rolling this level
+    /// back ends them too.
+    pub merged: Vec<Xid>,
+    /// `pending_creates.len()` / `pending_unlinks.len()` at SAVEPOINT: what
+    /// lies beyond belongs to this level (or deeper).
+    pub creates_mark: usize,
+    pub unlinks_mark: usize,
+    /// The parameter values at SAVEPOINT.
+    pub settings: SettingsMark,
+}
+
+impl SubXact {
+    /// The XIDs this level owns: its own and those released into it.
+    pub fn all_xids(&self) -> impl Iterator<Item = Xid> + '_ {
+        self.xid.into_iter().chain(self.merged.iter().copied())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -457,9 +574,35 @@ pub struct Transaction {
     /// Repeatable Read: the snapshot of the first statement, kept (and
     /// registered, so it holds the horizon) until the transaction ends.
     pub xact_snapshot: Option<RegisteredSnapshot>,
+    /// The open SAVEPOINT levels, outermost first. `xid` stays the top-level
+    /// XID; the writes of a statement use [`Transaction::write_xid`].
+    pub subs: Vec<SubXact>,
+    /// The tokens of the subtransactions' XIDs (their drop is a safety net,
+    /// like `guard`'s).
+    pub sub_guards: Vec<XidGuard>,
 }
 
 impl Transaction {
+    /// The XID that writes are made with: the innermost open
+    /// subtransaction's, or the top-level one when there is none.
+    pub fn write_xid(&self) -> Option<Xid> {
+        match self.subs.last() {
+            Some(s) => s.xid,
+            None => self.xid,
+        }
+    }
+
+    /// Whether a statement that writes must first get an XID (the top-level
+    /// one, or the innermost subtransaction's).
+    pub fn needs_xid(&self) -> bool {
+        self.guard.is_none() || self.subs.last().is_some_and(|s| s.xid.is_none())
+    }
+
+    /// The innermost open SAVEPOINT level named `name`.
+    pub fn find_savepoint(&self, name: &str) -> Option<usize> {
+        self.subs.iter().rposition(|s| s.name == name)
+    }
+
     pub fn new() -> Self {
         Transaction {
             cid: FIRST_COMMAND_ID,
@@ -467,11 +610,10 @@ impl Transaction {
         }
     }
 
-    /// Whether `x` is this transaction's XID. Visibility and locking code
-    /// uses this instead of comparing with `xid` (D2: subtransactions would
-    /// extend it).
+    /// Whether `x` is this transaction's XID or one of its open
+    /// subtransactions' (released ones included).
     pub fn owns_xid(&self, x: Xid) -> bool {
-        self.xid == Some(x)
+        self.xid == Some(x) || self.subs.iter().any(|s| s.all_xids().any(|y| y == x))
     }
 
     /// `wal_flush_upto` を大きい方に更新する。
@@ -485,7 +627,7 @@ impl Transaction {
     /// assigned. Sets `cid_used`.
     pub fn write_ctx(&mut self) -> Result<WriteCtx> {
         let xid = self
-            .xid
+            .write_xid()
             .ok_or_else(|| Error::internal("write without a transaction ID (no XID assigned)"))?;
         self.cid_used = true;
         Ok(WriteCtx { xid, cid: self.cid })
@@ -1196,6 +1338,7 @@ mod tests {
                 XactRecord {
                     time_us: 1,
                     rels: vec![],
+                    subs: vec![],
                 }
                 .builder(XACT_COMMIT, Xid(3)),
             )
@@ -1219,6 +1362,7 @@ mod tests {
                 XactRecord {
                     time_us: 1,
                     rels: vec![],
+                    subs: vec![],
                 }
                 .builder(XACT_COMMIT, Xid(3)),
             )
@@ -1236,6 +1380,7 @@ mod tests {
                 XactRecord {
                     time_us: 1,
                     rels: vec![],
+                    subs: vec![],
                 }
                 .builder(XACT_COMMIT, Xid(3)),
             )

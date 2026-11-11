@@ -242,6 +242,14 @@ interval のフィールド指定（`year to month` など）と `interval(p)` �
 | M5-Q160 | TS-Q11 | extended のクライアント側の整形の差は `skipif postgres-extended` | sqllogictest 側の都合 | 別ファイルにするとファイルが倍 |
 | M5-Q161 | TS-Q12 | 結合・安定化に 5 日（クリティカルパスに含める） | 全ジョブを通した最初の不具合 | 縮めると安定性が下がる |
 
+## 3b. 追補: SAVEPOINT（`11-savepoint.md`、`M5-SP-Q1`〜`Q10`。詳細は QUESTIONS.md）
+
+| 通し | ID | 仮決め | 理由 | 変えたい場合の影響 |
+|---|---|---|---|---|
+| M5-Q162 | SP-Q1 | SAVEPOINT を M5 で実装（M5-Q1 を覆す）。COMMIT レコードにサブの XID を載せる | 接続時に SAVEPOINT を使うドライバが繋がる | — |
+| M5-Q163 | SP-Q3 | ROLLBACK TO はリレーションロックを解放しない（KD-4） | 安全側。ロックの取得元の記録が要る | レベルごとにロックを記録して解放（+1 日） |
+| M5-Q164 | SP-Q4 | 親の行ロックをサブの UPDATE / DELETE が上書きして戻すと親の行ロックが外れる（KD-4） | MultiXact に更新者を入れない（D6） | 永続 MultiXact（KD-1 と同じ解消） |
+
 ## 4. ★ の集計（実装前に決める。5 日目の凍結点）
 
 M5-Q4（MultiXact）、Q6（`yz_relxid` / `yz_datxid`）、Q8（配列）、Q15（`int2[]`）、Q20（`yz_datxid` の値の規則）、Q37（更新者の xmax）、Q53（`HEAP2 INPLACE`）、Q57（FSM。★は VC-Q6）、Q62（TID の再利用）、Q84（多次元配列）、Q121（`mock_auth_nonce`）、Q136（SCRAM の iterations の読み方）、Q141・Q142（DBASE の WAL）。TD の `time`（i64 LE）と `interval`（16 バイト）のディスク形式は 06 TD-D の符号化と 00 §3.7（確認事項としては番号を持たない）。**00 §3.7 の表とこの集計がずれたら、章の記述を正とする。**

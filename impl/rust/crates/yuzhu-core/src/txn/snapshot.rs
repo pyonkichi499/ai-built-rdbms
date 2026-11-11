@@ -33,6 +33,7 @@ impl RegisteredSnapshot {
         let mut s = self.snap.clone();
         s.curcid = curcid;
         s.own_xid = own;
+        s.own_subs = own.map_or_else(Vec::new, |top| self.procs.live_subs(top));
         s
     }
 }
