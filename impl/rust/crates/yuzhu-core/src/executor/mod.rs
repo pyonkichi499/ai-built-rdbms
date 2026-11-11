@@ -191,6 +191,8 @@ pub struct ExecCtx<'a> {
     pub wait: Option<WaitCtx<'a>>,
     /// Repeatable Read のときだけ `Some`（`snapshot` と同じもの。40001 の判定に使う。`m5/02` §5.6）。
     pub xact_snapshot: Option<&'a Snapshot>,
+    /// Extended Query の `$n` の値（添字は `n - 1`。Simple Query では空）。
+    pub bind_params: &'a [Datum],
 }
 
 /// `ExecCtx` が所有する実行時の状態の束。中断中のポータルが持ち越すために
@@ -222,6 +224,8 @@ pub struct ExecEnv<'a> {
     pub instr: Option<&'a Rc<instrument::Instrumentation>>,
     /// 行ロック・更新の待ち（`ExecCtx::wait` になる）。`None` なら待たない。
     pub wait: Option<WaitCtx<'a>>,
+    /// Extended Query の `$n` の値（`ExecCtx::bind_params` になる）。
+    pub bind_params: &'a [Datum],
 }
 
 impl std::fmt::Debug for ExecEnv<'_> {
@@ -256,6 +260,7 @@ impl<'a> ExecEnv<'a> {
             mem_limit: DEFAULT_QUERY_MEM_LIMIT,
             instr: None,
             wait: None,
+            bind_params: &[],
         }
     }
 }
@@ -351,6 +356,7 @@ impl<'a> ExecCtx<'a> {
             instr: env.instr.cloned(),
             wait: env.wait,
             xact_snapshot: env.xact_snapshot,
+            bind_params: env.bind_params,
         }
     }
 

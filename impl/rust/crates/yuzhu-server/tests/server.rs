@@ -217,12 +217,17 @@ fn postgres_crate_connects_and_queries_get_responses() {
 }
 
 #[test]
-fn postgres_crate_extended_query_gets_feature_not_supported() {
+fn postgres_crate_extended_query_binds_parameters() {
     let addr = start_server(10);
     let mut client = pg_connect(addr);
-    let err = client.query("SELECT 1", &[]).unwrap_err();
-    let db = err.as_db_error().expect("db error");
-    assert_eq!(db.code().code(), "0A000");
+    // postgres クレートは結果をバイナリで受け取り、パラメータもバイナリで送る。
+    let rows = client.query("SELECT 1", &[]).unwrap();
+    assert_eq!(rows[0].get::<_, i32>(0), 1);
+    let rows = client
+        .query("SELECT $1::int4 + 1, $2::text", &[&41i32, &"x"])
+        .unwrap();
+    assert_eq!(rows[0].get::<_, i32>(0), 42);
+    assert_eq!(rows[0].get::<_, String>(1), "x");
     // Simple Query still works afterwards.
     let _ = client.simple_query("SELECT 1");
     assert!(!client.is_closed());

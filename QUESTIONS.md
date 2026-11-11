@@ -350,3 +350,10 @@
   - `DeleteExec` は待ちも EvalPlanQual も RR の 40001 も無く、並行更新に当たると XX000 だった。`delete_row`（待ち・FK の after_delete）を使い、RC は最新版をロックして `recheck` を評価し直し、RR は 40001 にする。`Deleted`（相手が先に削除）は RC では行を飛ばす（以前は XX000。planner の単体テスト `self_modified_rows` の期待を直した）。
 - **M5-RR-Q5 `tests/slt/m5/rr/rr_two_conn.slt` の `UPDATE ... RETURNING id`（0 行）は RETURNING 未実装のため `statement ok` の UPDATE に変えた。** pg でも結果は同じ。RETURNING 実装後に戻してもよい。
 - **残っている失敗（RR の対象外）**: `isolation` の `deadlock-*` `for-update-nowait-skip` `lock-table-queue` `idle-session-lock-release`（timeout 判定の揺れ、RETURNING、ALTER ADD COLUMN）、`unique-wait` `index-unique-wait`（一意検査の待ちが未配線）、`fk-parent-delete-race`（FK の DDL）、`vacuum-line-pointer-reuse`。`slt/m5/rowlock` の `for_key_share`（KD-1）、`for_update_errors` `for_update_limit_order`（サブクエリ内の FOR UPDATE）。`--blocking-detection pg`（既定）は `$n` パラメータ未対応で動かないので `timeout` で実行した。
+
+## M5: Extended Query の `$n` とバイナリ形式で決めたこと（2026-11-08 JST。推奨案で進めた）
+
+- **M5-XQ-Q1 `$n` は計画時に値へ置き換えず、実行時に `ExecEnv::bind_params` から読む。** 解析済みの木に副問い合わせが入っていても置換の漏れがなく、`ExternParam` は畳み込まれないので M4 の planner はそのまま使える。パラメータ値で計画が変わる最適化（値を見た索引選択など）は M6 以降。
+- **M5-XQ-Q2 Execute のたびに文を解析し直す（解析結果は持たない）。** 設計 D19 の「解析結果の使い回し」は入れていない。Parse で確定した `$n` の型を `analyze_with_params` に渡すので結果は同じ。使い回しは負荷を見てから（+0.5 日）。
+- **M5-XQ-Q3 鍵が古くなった準備済み文は、型が同じなら解析し直して通し、型が変われば 0A000。** PostgreSQL の `cached plan must not change result type`（0A000）と同じ。isolation ランナーは Parse を 1 回だけして使い回すので、他セッションの DDL のあとも通る必要があった。
+- **M5-XQ-Q4 バイナリの結果列を持つ RETURNING・EXPLAIN・SHOW も `Output.raw_rows` 経由で返す。** テキスト列（EXPLAIN・SHOW）はバイト列がそのまま同じ。

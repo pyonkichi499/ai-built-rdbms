@@ -4,8 +4,8 @@
 //! `RecvBuf` から値を読む。値の長さが決まっている型は `binary_recv` が必要な分だけ読み、余りの検査は
 //! 呼び出し側が `RecvBuf::finish` で行う（`input_binary` は両方をまとめた入口）。
 //!
-//! numeric・日付時刻・bytea・uuid・bpchar・配列は TY-6 / TD-5 が持つ。それらは `deferred_send` /
-//! `deferred_recv` の `match` に足す（今は `0A000`）。`supports_binary` も同じ表に合わせて更新する。
+//! numeric・bytea・uuid・bpchar・（要素にバイナリの入出力がある 1 次元の）配列は `deferred_send` /
+//! `deferred_recv` が持つ。日付時刻は `datetime.rs`。新しい型は `supports_binary` と同じ表に足す。
 
 use super::array::ArrayValue;
 use super::{Datum, MAX_IDENTIFIER_LENGTH, SqlType, Tid, oid};
@@ -88,9 +88,18 @@ fn bad_format(msg: impl Into<String>) -> Error {
 
 /// この型にバイナリの入出力があるか（`pg_type.typsend` / `typreceive` と `Describe` の判断に使う）。
 pub fn supports_binary(type_oid: u32) -> bool {
+    scalar_supports_binary(type_oid) || element_of(type_oid).is_some()
+}
+
+fn scalar_supports_binary(type_oid: u32) -> bool {
     matches!(
         type_oid,
-        oid::BOOL
+        oid::NUMERIC
+            | oid::BPCHAR
+            | oid::BYTEA
+            | oid::UUID
+            | oid::REGNAMESPACE
+            | oid::BOOL
             | oid::CHAR
             | oid::NAME
             | oid::INT8
@@ -133,15 +142,130 @@ fn mismatch(d: &Datum, ty: SqlType) -> Error {
     ))
 }
 
-/// TY-6 / TD-5 が足す型の send。表に無い型は、バイナリの出力関数が無い（`42883`）。
+/// numeric・bpchar・bytea・uuid・配列の send。表に無い型は、バイナリの出力関数が無い（`42883`）。
 fn deferred_send(d: &Datum, ty: SqlType) -> Result<Vec<u8>> {
-    let _ = d;
-    Err(no_binary(ty.oid, "output"))
+    match (ty.oid, d) {
+        (oid::NUMERIC, Datum::Numeric(n)) => Ok(super::numeric::numeric_send(n)),
+        (oid::BPCHAR, Datum::BpChar(s) | Datum::Text(s)) => Ok(super::bpchar::bpchar_send(s)),
+        (oid::BYTEA, Datum::Bytea(b)) => Ok(b.clone()),
+        (oid::UUID, Datum::Uuid(u)) => Ok(u.to_vec()),
+        (o, Datum::Array(a)) if element_of(o).is_some() => send_array(a),
+        (o, Datum::Int4Array(items)) if element_of(o) == Some(oid::INT4) => {
+            let items = items
+                .iter()
+                .map(|v| v.map_or(Datum::Null, Datum::Int4))
+                .collect();
+            send_array(&ArrayValue::one_dim(oid::INT4, items))
+        }
+        (o, _) if supports_binary(o) => Err(mismatch(d, ty)),
+        _ => Err(no_binary(ty.oid, "output")),
+    }
 }
 
-/// TY-6 / TD-5 が足す型の recv。
-fn deferred_recv(_buf: &mut RecvBuf<'_>, ty: SqlType) -> Result<Datum> {
-    Err(no_binary(ty.oid, "input"))
+/// numeric・bpchar・bytea・uuid・配列の recv。
+fn deferred_recv(buf: &mut RecvBuf<'_>, ty: SqlType) -> Result<Datum> {
+    match ty.oid {
+        oid::NUMERIC => super::numeric::numeric_recv(buf.rest(), ty.typmod),
+        oid::BPCHAR => super::bpchar::bpchar_recv(buf.rest(), ty.typmod),
+        oid::BYTEA => Ok(Datum::Bytea(buf.rest().to_vec())),
+        oid::UUID => {
+            let mut u = [0u8; 16];
+            u.copy_from_slice(buf.take(16)?);
+            Ok(Datum::Uuid(u))
+        }
+        o => match element_of(o) {
+            Some(elem) => recv_array(buf, elem),
+            None => Err(no_binary(o, "input")),
+        },
+    }
+}
+
+/// バイナリの入出力がある要素型を持つ（ベクタでない）配列型の要素型。
+fn element_of(array_oid: u32) -> Option<u32> {
+    if super::typeinfo::array_kind(array_oid)? != super::typeinfo::ArrayKind::Regular {
+        return None;
+    }
+    let elem = super::typeinfo::element_type(array_oid)?;
+    scalar_supports_binary(elem).then_some(elem)
+}
+
+/// `array_send`: 次元・下限・要素（長さつき、NULL は −1）。
+fn send_array(a: &ArrayValue) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let ndim = i32::try_from(a.dims.len()).unwrap_or(i32::MAX);
+    out.extend_from_slice(&ndim.to_be_bytes());
+    let has_null = a.items.iter().any(Datum::is_null);
+    out.extend_from_slice(&i32::from(has_null).to_be_bytes());
+    out.extend_from_slice(&a.elem_type.to_be_bytes());
+    for dim in &a.dims {
+        out.extend_from_slice(&dim.len.to_be_bytes());
+        out.extend_from_slice(&dim.lbound.to_be_bytes());
+    }
+    let elem = SqlType::of(a.elem_type);
+    for item in &a.items {
+        if item.is_null() {
+            out.extend_from_slice(&(-1i32).to_be_bytes());
+        } else {
+            let b = binary_send(item, elem)?;
+            let len = i32::try_from(b.len()).map_err(|_| {
+                Error::new(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "array element is too large",
+                )
+            })?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&b);
+        }
+    }
+    Ok(out)
+}
+
+/// `array_recv`（M5 は 1 次元まで）。
+fn recv_array(buf: &mut RecvBuf<'_>, elem: u32) -> Result<Datum> {
+    let ndim = buf.i32()?;
+    if !(0..=i32::try_from(super::array::MAXDIM).unwrap_or(6)).contains(&ndim) {
+        return Err(bad_format(format!("invalid number of dimensions: {ndim}")));
+    }
+    let flags = buf.i32()?;
+    if flags != 0 && flags != 1 {
+        return Err(bad_format(format!("invalid array flags: {flags}")));
+    }
+    if buf.u32()? != elem {
+        return Err(bad_format("wrong element type"));
+    }
+    if ndim == 0 {
+        return Ok(Datum::Array(Box::new(ArrayValue::empty(elem))));
+    }
+    if usize::try_from(ndim).unwrap_or(usize::MAX) > super::array::M5_MAX_NDIM {
+        return Err(Error::not_supported(
+            "multidimensional arrays are not supported yet",
+        ));
+    }
+    let len = buf.i32()?;
+    let lbound = buf.i32()?;
+    if len < 0 {
+        return Err(bad_format("invalid array dimension"));
+    }
+    if len == 0 {
+        return Ok(Datum::Array(Box::new(ArrayValue::empty(elem))));
+    }
+    let ty = SqlType::of(elem);
+    let mut items = Vec::new();
+    for _ in 0..len {
+        let l = buf.i32()?;
+        if l == -1 {
+            items.push(Datum::Null);
+            continue;
+        }
+        let n = usize::try_from(l).map_err(|_| bad_format("insufficient data left in message"))?;
+        let mut sub = RecvBuf::new(buf.take(n)?);
+        items.push(binary_recv(&mut sub, ty)?);
+        sub.finish()
+            .map_err(|_| bad_format("improper binary format in array element"))?;
+    }
+    Ok(Datum::Array(Box::new(ArrayValue::from_vec(
+        elem, lbound, items,
+    )?)))
 }
 
 fn no_binary(type_oid: u32, dir: &str) -> Error {
@@ -165,10 +289,12 @@ pub fn binary_send(d: &Datum, ty: SqlType) -> Result<Vec<u8>> {
             oid::TEXT | oid::VARCHAR | oid::UNKNOWN | oid::PG_NODE_TREE | oid::NAME,
             Datum::Text(s),
         ) => s.as_bytes().to_vec(),
-        (oid::OID | oid::REGPROC | oid::REGCLASS | oid::REGTYPE, Datum::Oid(v)) => {
-            v.to_be_bytes().to_vec()
-        }
-        (oid::XID, Datum::Xid(v)) | (oid::CID, Datum::Cid(v)) => v.to_be_bytes().to_vec(),
+        (
+            oid::OID | oid::REGPROC | oid::REGCLASS | oid::REGTYPE | oid::REGNAMESPACE,
+            Datum::Oid(v),
+        )
+        | (oid::XID, Datum::Xid(v))
+        | (oid::CID, Datum::Cid(v)) => v.to_be_bytes().to_vec(),
         (oid::TID, Datum::Tid(t)) => {
             let mut v = t.block.to_be_bytes().to_vec();
             v.extend_from_slice(&t.offset.to_be_bytes());
@@ -181,7 +307,6 @@ pub fn binary_send(d: &Datum, ty: SqlType) -> Result<Vec<u8>> {
             send_vector(oid::OID, items.iter().map(|v| v.to_be_bytes().to_vec()))
         }
         (o, _) if is_datetime(o) => return super::datetime::binary_send(d, ty),
-        (o, _) if supports_binary(o) => return Err(mismatch(d, ty)),
         _ => return deferred_send(d, ty),
     })
 }
@@ -250,7 +375,9 @@ pub fn binary_recv(buf: &mut RecvBuf<'_>, ty: SqlType) -> Result<Datum> {
             }
             Datum::Text(s)
         }
-        oid::OID | oid::REGPROC | oid::REGCLASS | oid::REGTYPE => Datum::Oid(buf.u32()?),
+        oid::OID | oid::REGPROC | oid::REGCLASS | oid::REGTYPE | oid::REGNAMESPACE => {
+            Datum::Oid(buf.u32()?)
+        }
         oid::XID => Datum::Xid(buf.u32()?),
         oid::CID => Datum::Cid(buf.u32()?),
         oid::TID => Datum::Tid(Tid {
@@ -482,6 +609,66 @@ mod tests {
             "42883"
         );
         assert!(binary_send(&Datum::Int4(1), SqlType::INT8).is_err());
+    }
+
+    #[test]
+    fn numeric_bytea_uuid_bpchar() {
+        // numeric 12.34: ndigits 2, weight 0, sign 0, dscale 2, digits 12, 3400
+        let b = hex("0002 0000 0000 0002 000c 0d48");
+        let d = input_binary(&b, SqlType::NUMERIC).unwrap();
+        assert_eq!(binary_send(&d, SqlType::NUMERIC).unwrap(), b);
+        let by = Datum::Bytea(vec![0, 1, 0xff]);
+        let ty = SqlType::of(oid::BYTEA);
+        assert_eq!(binary_send(&by, ty).unwrap(), [0, 1, 0xff]);
+        assert_eq!(input_binary(&[0, 1, 0xff], ty).unwrap(), by);
+        let ty = SqlType::of(oid::UUID);
+        let u = Datum::Uuid([7; 16]);
+        assert_eq!(input_binary(&[7; 16], ty).unwrap(), u);
+        assert_eq!(code(input_binary(&[7; 15], ty)), "08P01");
+        assert_eq!(code(input_binary(&[7; 17], ty)), "22P03");
+        let ty = SqlType::of(oid::BPCHAR);
+        assert_eq!(
+            binary_send(&Datum::BpChar("ab ".into()), ty).unwrap(),
+            b"ab "
+        );
+        assert!(supports_binary(oid::NUMERIC) && supports_binary(oid::INT4_ARRAY));
+    }
+
+    #[test]
+    fn array_roundtrip_and_errors() {
+        let ty = SqlType::of(oid::INT4_ARRAY);
+        let a = Datum::Array(Box::new(ArrayValue::one_dim(
+            oid::INT4,
+            vec![Datum::Int4(1), Datum::Null, Datum::Int4(3)],
+        )));
+        let b = binary_send(&a, ty).unwrap();
+        assert_eq!(
+            b,
+            hex(
+                "00000001 00000001 00000017 00000003 00000001 00000004 00000001 ffffffff 00000004 00000003"
+            )
+        );
+        assert_eq!(input_binary(&b, ty).unwrap(), a);
+        let empty = Datum::Array(Box::new(ArrayValue::empty(oid::INT4)));
+        let b = binary_send(&empty, ty).unwrap();
+        assert_eq!(b, hex("00000000 00000000 00000017"));
+        assert_eq!(input_binary(&b, ty).unwrap(), empty);
+        // 要素型が違う / 要素の長さが違う / 余り。
+        assert_eq!(
+            code(input_binary(&hex("00000000 00000000 00000019"), ty)),
+            "22P03"
+        );
+        assert_eq!(
+            code(input_binary(
+                &hex("00000001 00000000 00000017 00000001 00000001 00000002 0001"),
+                ty
+            )),
+            "08P01"
+        );
+        assert_eq!(
+            code(input_binary(&hex("00000000 00000000 00000017 00"), ty)),
+            "22P03"
+        );
     }
 
     #[test]

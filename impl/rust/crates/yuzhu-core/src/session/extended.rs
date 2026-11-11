@@ -3,14 +3,16 @@
 //! XQ-2a の範囲: 文とポータルの表、暗黙のトランザクション（Sync まで）、Sync、Describe、Close、
 //! 失敗したブロック、エラーの後始末。次は仮実装で、後続の担当が置き換える。
 //!
-//! - 再解析はしない（XQ-5）。解析の鍵（世代・search_path・DateStyle・TimeZone）が Parse のときと
-//!   変わっていたら Bind / Describe は `0A000` で止める。
+//! - 解析の鍵（世代・`search_path`・`DateStyle`・`TimeZone`）が Parse のときと変わっていたら、Bind / Describe /
+//!   Execute が解析し直して（`check_fresh`）、`$n` の型と結果の列が変わっていれば `0A000` で止める。
 //! - Execute の方式は文で決まる（XQ-D3）。ロックなしの SELECT は `OneSelect`: Bind で計画と実行器を作って
 //!   スナップショットを登録したまま持ち、Execute ごとに `max_rows` 行ずつ進める（`PortalSuspended`）。
 //!   RETURNING つき DML・SHOW・EXPLAIN は初回の Execute で完走して行を保存し（`Stored`）、
 //!   それ以外は完走してタグだけ返す（`Multi`）。いずれも完走した後の Execute は 55000。
 //! - `OneSelect` の実行は Execute ごとに共有ストレージバリアを取り直す（メッセージの間は持たない）。
-//! - `$n`（XQ-3）とバイナリ形式（XQ-4）は未対応。宣言の型が 0 の引数は `42P18`、バイナリは `0A000`。
+//! - `$n` は Parse で型を推論し（`analyze_with_params`）、Bind で値にして `BindState` に持つ。Execute の間は
+//!   `ExtStore::cur` に載せ、`StmtEnv` が解析（`$n` の型）と実行器（`ExecEnv::bind_params`）へ渡す。
+//!   バイナリ形式は入力が `input_binary`、出力が `row_raw` / `binary_send`。
 //! - Bind でのリレーションロックは取らない（Simple Query も `lock_statement_relations` をまだ呼ばない）。
 
 use std::collections::{HashMap, VecDeque};
@@ -105,7 +107,15 @@ pub(super) struct PreparedStmt {
     kind: Kind,
     param_types: Vec<Oid>,
     columns: Option<Arc<[ColumnDesc]>>,
-    key: Option<AnalysisKey>,
+    /// 解析したときの鍵。古くなったら `check_fresh` が解析し直して更新する。
+    key: std::sync::Mutex<Option<AnalysisKey>>,
+}
+
+fn lock_key(
+    key: &std::sync::Mutex<Option<AnalysisKey>>,
+) -> std::sync::MutexGuard<'_, Option<AnalysisKey>> {
+    key.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -164,14 +174,22 @@ enum PortalRun {
     Failed,
 }
 
+/// Bind が決めた `$n` の型と値、結果の形式（列ごと）。
+#[derive(Debug, Default)]
+pub(super) struct BindState {
+    pub(super) types: Vec<Oid>,
+    pub(super) values: Vec<Datum>,
+    /// 結果の列ごとの形式。空ならすべてテキスト。
+    pub(super) result_formats: Vec<Format>,
+}
+
 #[derive(Debug)]
 pub(super) struct Portal {
     stmt: Arc<PreparedStmt>,
     txn_serial: u64,
     strategy: Strategy,
-    /// 束縛済みの値（`$n` を読む XQ-3 が使う）。
-    #[allow(dead_code)]
-    params: Vec<Datum>,
+    /// 束縛済みの `$n`（Execute の間 `ExtStore::cur` に載せる）。
+    params: Arc<BindState>,
     columns: Option<Vec<ColumnDesc>>,
     run: PortalRun,
 }
@@ -187,6 +205,8 @@ struct BatchState {
 pub(super) struct ExtStore {
     stmts: HashMap<String, Arc<PreparedStmt>>,
     portals: HashMap<String, Portal>,
+    /// 実行中のポータルの `$n`（`with_stmt_env` が読む）。
+    pub(super) cur: Option<Arc<BindState>>,
     batch: BatchState,
 }
 
@@ -320,14 +340,41 @@ impl Session {
             .ok_or_else(|| stmt_missing(name))
     }
 
-    /// 鍵が変わっていたら止める（仮。再解析は XQ-5）。
-    fn check_fresh(&self, ps: &PreparedStmt) -> Result<()> {
-        match &ps.key {
-            Some(k) if *k != self.analysis_key()? => {
-                Err(not_yet("re-analysis of a stale prepared statement"))
-            }
-            _ => Ok(()),
+    /// 鍵（世代・`search_path`・`DateStyle`・`TimeZone`）が変わっていたら解析し直す（PostgreSQL の
+    /// `RevalidateCachedQuery`）。`$n` の型と結果の列が変わっていたら `0A000`
+    /// （`cached plan must not change result type`）。実行時の計画は Execute ごとに作るので、
+    /// ここは型の検査と鍵の更新だけをする。
+    fn check_fresh(&mut self, ps: &PreparedStmt) -> Result<()> {
+        let Some(old) = lock_key(&ps.key).clone() else {
+            return Ok(());
+        };
+        let now = self.analysis_key()?;
+        if old == now {
+            return Ok(());
         }
+        let Some(stmt) = ps.stmt.clone() else {
+            return Ok(());
+        };
+        let (_, cols, types) = self.analyze_for_parse(&stmt, &ps.param_types)?;
+        let same_columns = match (&cols, &ps.columns) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| {
+                        x.name == y.name
+                            && x.type_oid == y.type_oid
+                            && x.type_modifier == y.type_modifier
+                    })
+            }
+            _ => false,
+        };
+        if types != ps.param_types || !same_columns {
+            return Err(Error::not_supported(
+                "cached plan must not change result type",
+            ));
+        }
+        *lock_key(&ps.key) = Some(now);
+        Ok(())
     }
 
     /// SELECT・DML・EXPLAIN を解析して、結果の列と（DML の）RETURNING の有無を返す。
@@ -335,7 +382,7 @@ impl Session {
         &mut self,
         stmt: &Statement,
         declared: &[Oid],
-    ) -> Result<(Kind, Option<Vec<ColumnDesc>>)> {
+    ) -> Result<(Kind, Option<Vec<ColumnDesc>>, Vec<Oid>)> {
         let cluster = self.cluster()?;
         let Some(db) = self.db.clone() else {
             return Err(Error::internal("session has a cluster but no database"));
@@ -350,7 +397,7 @@ impl Session {
                     ));
                 }
             }
-            let bound = crate::analyzer::analyze(stmt, env.catalog)?;
+            let (bound, types) = crate::analyzer::analyze_with_params(stmt, env.catalog, declared)?;
             let mut kind = Kind::of(stmt);
             if let Kind::Dml { .. } = kind {
                 kind = Kind::Dml {
@@ -374,7 +421,7 @@ impl Session {
                 BoundStatement::Explain(_) => Some(vec![text_column("QUERY PLAN")]),
                 _ => None,
             };
-            Ok((kind, cols))
+            Ok((kind, cols, types))
         })
     }
 
@@ -426,19 +473,21 @@ impl Session {
         }
         let mut columns = None;
         let mut key = None;
+        let mut param_types = declared.to_vec();
         if let Some(s) = &stmt {
             if kind.analyzed() {
                 // 世代は解析の前に読む（解析中に進めば、次の Bind が古さを見つける）。
                 key = Some(self.analysis_key()?);
-                let (k, cols) = self.analyze_for_parse(s, declared)?;
+                let (k, cols, types) = self.analyze_for_parse(s, declared)?;
                 kind = k;
                 columns = cols;
+                param_types = types;
             } else if let Statement::Show(sh) = s {
                 columns = Some(Self::show_columns(sh));
             }
         }
-        // `$n` の推論は XQ-3。それまでは宣言の型だけを使い、0（未指定）は決められない。
-        if let Some(i) = declared.iter().position(|&o| o == 0) {
+        // 解析しない文（ユーティリティ）の `$n` は推論しない。0（未指定）は決められない。
+        if let Some(i) = param_types.iter().position(|&o| o == 0) {
             return Err(Error::new(
                 sqlstate::INDETERMINATE_DATATYPE,
                 format!("could not determine data type of parameter ${}", i + 1),
@@ -449,9 +498,9 @@ impl Session {
             sql: Arc::from(sql),
             stmt: stmt.map(Arc::new),
             kind,
-            param_types: declared.to_vec(),
+            param_types,
             columns: columns.map(Arc::from),
-            key,
+            key: std::sync::Mutex::new(key),
         };
         self.ext.stmts.insert(name.to_owned(), Arc::new(ps));
         Ok(())
@@ -538,6 +587,11 @@ impl Session {
                 })
                 .collect::<Vec<_>>()
         });
+        let params = Arc::new(BindState {
+            types: ps.param_types.clone(),
+            values,
+            result_formats: columns.iter().flatten().map(|c| c.format).collect(),
+        });
         let strategy = match ps.kind {
             Kind::Empty => Strategy::Empty,
             Kind::Query if Self::streams(ps) => Strategy::OneSelect,
@@ -558,7 +612,7 @@ impl Session {
                 stmt: Arc::clone(ps),
                 txn_serial: self.txn_serial,
                 strategy,
-                params: values,
+                params,
                 columns,
                 run,
             },
@@ -600,8 +654,10 @@ impl Session {
                     i + 1
                 ))
             };
+            let ty = SqlType::of(ps.param_types[i]);
             if fmt == Format::Binary {
-                return Err(ctx(not_yet("binary parameters")));
+                out.push(crate::types::binary::input_binary(raw, ty).map_err(ctx)?);
+                continue;
             }
             let s = std::str::from_utf8(raw).map_err(|e| ctx(invalid_utf8(raw, &e)))?;
             if raw.contains(&0) {
@@ -610,7 +666,7 @@ impl Session {
                     "invalid byte sequence for encoding \"UTF8\": 0x00",
                 )));
             }
-            let d = io::input_text_env(s, SqlType::of(ps.param_types[i]), &env).map_err(ctx)?;
+            let d = io::input_text_env(s, ty, &env).map_err(ctx)?;
             out.push(d);
         }
         Ok(out)
@@ -629,7 +685,7 @@ impl Session {
         self.finish(r, Some(&ps.sql))
     }
 
-    fn describe_stmt_inner(&self, ps: &PreparedStmt) -> Result<StatementDescription> {
+    fn describe_stmt_inner(&mut self, ps: &PreparedStmt) -> Result<StatementDescription> {
         if self.state == TxState::Failed && ps.columns.is_some() && ps.kind != Kind::TxExit {
             return Err(in_failed());
         }
@@ -682,7 +738,9 @@ impl Session {
             Err(in_failed())
         } else {
             self.arm_timeout();
+            self.ext.cur = Some(Arc::clone(&p.params));
             let r = self.execute_portal(portal, &mut p, max_rows, sink);
+            self.ext.cur = None;
             self.disarm_timeout();
             r
         };
@@ -721,12 +779,6 @@ impl Session {
             else {
                 unreachable!("checked above");
             };
-            if p.columns
-                .as_ref()
-                .is_some_and(|c| c.iter().any(|c| c.format == Format::Binary))
-            {
-                return Err(not_yet("binary result formats"));
-            }
             let outcome = self.run_select(&mut run, max_rows, sink)?;
             p.run = if matches!(outcome, ExecOutcome::Suspended) {
                 PortalRun::Select(run)
@@ -758,11 +810,14 @@ impl Session {
                     }
                     _ => (tag, false),
                 };
-                let rows = out
-                    .rows
-                    .into_iter()
-                    .map(|r| r.into_iter().map(|v| v.map(String::into_bytes)).collect())
-                    .collect();
+                let rows = match out.raw_rows {
+                    Some(raw) => raw.into(),
+                    None => out
+                        .rows
+                        .into_iter()
+                        .map(|r| r.into_iter().map(|v| v.map(String::into_bytes)).collect())
+                        .collect(),
+                };
                 p.run = PortalRun::Stored(StoredRows {
                     rows,
                     tag: prefix,
@@ -776,13 +831,6 @@ impl Session {
         let PortalRun::Stored(stored) = &mut p.run else {
             return Err(Error::internal("portal in an unexpected state"));
         };
-        let binary = p
-            .columns
-            .as_ref()
-            .is_some_and(|c| c.iter().any(|c| c.format == Format::Binary));
-        if binary && !stored.rows.is_empty() {
-            return Err(not_yet("binary result formats"));
-        }
         let mut sent: u64 = 0;
         while max_rows == 0 || sent < u64::from(max_rows) {
             let Some(row) = stored.rows.pop_front() else {
@@ -848,7 +896,7 @@ impl Session {
 
     /// 解析・計画して実行器を作る（最初の Execute）。
     fn plan_select(txn: &mut Transaction, env: &StmtEnv<'_>, stmt: &Statement) -> Result<Planned> {
-        let mut bound = crate::analyzer::analyze(stmt, env.catalog)?;
+        let mut bound = env.analyze(stmt)?;
         if !matches!(bound, BoundStatement::Select(_)) {
             return Err(Error::internal("portal statement is not a SELECT"));
         }
@@ -941,10 +989,7 @@ impl Session {
             let Some(row) = exec.next(ctx)? else {
                 return Ok(ExecOutcome::Complete(format!("SELECT {sent}")));
             };
-            let raw: Vec<Option<Vec<u8>>> = super::row_text(&row, types, env.type_env)?
-                .into_iter()
-                .map(|v| v.map(String::into_bytes))
-                .collect();
+            let raw = super::simple::row_raw(&row, types, env.type_env, |i| env.result_format(i))?;
             sink.data_row_raw(&raw).map_err(|e| io_failure(&e))?;
             sent += 1;
         }
@@ -1280,7 +1325,18 @@ mod tests {
         let (_tc, mut s) = setup();
         s.msg_parse("q", "SELECT 1", &[]).unwrap();
         simple(&mut s, "CREATE TABLE gen_bump (a int)");
-        assert_eq!(code(s.msg_bind("p", "q", &[], &[], &[])), "0A000");
+        // 世代が進んでも、型が変わらなければ解析し直して通る。
+        s.msg_bind("p", "q", &[], &[], &[]).unwrap();
+        s.msg_sync().unwrap();
+        // 結果の型が変わると 0A000。
+        simple(&mut s, "CREATE TABLE chg (a int)");
+        s.msg_parse("c", "SELECT * FROM chg", &[]).unwrap();
+        s.msg_sync().unwrap();
+        simple(&mut s, "DROP TABLE chg");
+        simple(&mut s, "CREATE TABLE chg (a text)");
+        let e = s.msg_bind("p", "c", &[], &[], &[]).unwrap_err();
+        assert_eq!(e.sqlstate.0, "0A000");
+        assert!(e.message.contains("must not change result type"));
         s.msg_sync().unwrap();
         // 構文エラーは位置つき。暗黙のトランザクションは中断される。
         let e = s.msg_parse("x", "SELECT FROM FROM", &[]).unwrap_err();
@@ -1361,5 +1417,240 @@ mod tests {
         assert_eq!(code(s.msg_execute("p", 0, &mut sink)), "22012");
         // 途中までの行はシンクに届いている。
         assert_eq!(sink.0.len(), 2);
+    }
+
+    // ----- `$n` とバイナリ形式（XQ-3 / XQ-4）-----
+
+    #[derive(Default)]
+    struct RawRows(Vec<Vec<Option<Vec<u8>>>>);
+
+    impl ResultSink for RawRows {
+        fn row_description(&mut self, _: &[ColumnDesc]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn data_row(&mut self, _: &[Option<String>]) -> std::io::Result<()> {
+            unreachable!("raw rows only")
+        }
+        fn data_row_raw(&mut self, v: &[Option<Vec<u8>>]) -> std::io::Result<()> {
+            self.0.push(v.to_vec());
+            Ok(())
+        }
+        fn command_complete(&mut self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn empty_query(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn error(&mut self, _: &Error) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn notice(&mut self, _: &Notice) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn parameter_status(&mut self, _: &str, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_raw(
+        s: &mut Session,
+        sql: &str,
+        declared: &[Oid],
+        pf: &[Format],
+        params: &[Option<&[u8]>],
+        rf: &[Format],
+    ) -> Vec<Vec<Option<Vec<u8>>>> {
+        s.msg_parse("", sql, declared).unwrap();
+        s.msg_bind("", "", pf, params, rf).unwrap();
+        let mut sink = RawRows::default();
+        s.msg_execute("", 0, &mut sink).unwrap();
+        sink.0
+    }
+
+    #[test]
+    fn infers_parameter_types_and_runs_text_params() {
+        let (_tc, mut s) = setup();
+        simple(&mut s, "CREATE TABLE t (id int PRIMARY KEY, name text)");
+        s.msg_parse("ins", "INSERT INTO t VALUES ($1, $2)", &[])
+            .unwrap();
+        let d = s.msg_describe_statement("ins").unwrap();
+        assert_eq!(d.param_types, [oid::INT4, oid::TEXT]);
+        for (i, n) in [("1", "a"), ("2", "b"), ("3", "c")] {
+            s.msg_bind(
+                "",
+                "ins",
+                &[],
+                &[Some(i.as_bytes()), Some(n.as_bytes())],
+                &[],
+            )
+            .unwrap();
+            let mut sink = Rows::default();
+            s.msg_execute("", 0, &mut sink).unwrap();
+        }
+        s.msg_sync().unwrap();
+        s.msg_parse(
+            "sel",
+            "SELECT name FROM t WHERE id >= $1 ORDER BY id LIMIT $2",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            s.msg_describe_statement("sel").unwrap().param_types,
+            [oid::INT4, oid::INT8]
+        );
+        s.msg_bind("p", "sel", &[], &[Some(b"2"), Some(b"5")], &[])
+            .unwrap();
+        let (o, rows) = exec(&mut s, "p", 0);
+        assert_eq!(o, ExecOutcome::Complete("SELECT 2".into()));
+        assert_eq!(rows, ["b", "c"]);
+        // 同じ文を別の値で束縛し直せる。NULL も渡せる。
+        s.msg_bind("p2", "sel", &[], &[None, Some(b"1")], &[])
+            .unwrap();
+        let (_, rows) = exec(&mut s, "p2", 0);
+        assert!(rows.is_empty());
+        // 数値でない文字列は 22P02。
+        assert_eq!(
+            code(s.msg_bind("p3", "sel", &[], &[Some(b"x"), Some(b"1")], &[])),
+            "22P02"
+        );
+    }
+
+    #[test]
+    fn undetermined_parameter_is_42p18() {
+        let (_tc, mut s) = setup();
+        assert_eq!(code(s.msg_parse("a", "SELECT $1 IS NULL", &[])), "42P18");
+    }
+
+    #[test]
+    fn binary_params_and_results() {
+        let (_tc, mut s) = setup();
+        let rows = run_raw(
+            &mut s,
+            "SELECT $1 + 1, $2, $3",
+            &[],
+            &[Format::Binary, Format::Binary, Format::Binary],
+            &[Some(&41i32.to_be_bytes()), Some(b"hello"), None],
+            &[Format::Binary, Format::Binary, Format::Binary],
+        );
+        // `$1 + 1` は int4。`$2` `$3` は text。
+        assert_eq!(
+            rows,
+            [vec![
+                Some(42i32.to_be_bytes().to_vec()),
+                Some(b"hello".to_vec()),
+                None
+            ]]
+        );
+        // 値の長さが合わなければ 22P03 / 08P01。
+        s.msg_parse("q", "SELECT $1::int8", &[]).unwrap();
+        let e = s
+            .msg_bind("", "q", &[Format::Binary], &[Some(&[0, 0, 0, 1])], &[])
+            .unwrap_err();
+        assert_eq!(e.sqlstate.0, "08P01");
+    }
+
+    #[test]
+    fn binary_result_of_assorted_types() {
+        let (_tc, mut s) = setup();
+        let rows = run_raw(
+            &mut s,
+            "SELECT 1::int2, true, 1.5::float8, 12.34::numeric, DATE '2000-01-02', \
+             $1::bytea, '{1,NULL,3}'::int4[]",
+            &[],
+            &[Format::Binary],
+            &[Some(b"ab")],
+            &[Format::Binary],
+        );
+        let r = &rows[0];
+        assert_eq!(r[0].as_deref(), Some(&[0, 1][..]));
+        assert_eq!(r[1].as_deref(), Some(&[1][..]));
+        assert_eq!(r[2].as_deref(), Some(&1.5f64.to_be_bytes()[..]));
+        // numeric 12.34: ndigits 2, weight 0, sign 0, dscale 2, digits 12 3400
+        assert_eq!(
+            r[3].as_deref(),
+            Some(&[0, 2, 0, 0, 0, 0, 0, 2, 0, 12, 13, 0x48][..])
+        );
+        assert_eq!(r[4].as_deref(), Some(&1i32.to_be_bytes()[..]));
+        assert_eq!(r[5].as_deref(), Some(&b"ab"[..]));
+        let arr = r[6].as_deref().unwrap();
+        // ndim 1, hasnull 1, elem int4, len 3, lbound 1, ...
+        assert_eq!(&arr[..4], &1i32.to_be_bytes());
+        assert_eq!(&arr[4..8], &1i32.to_be_bytes());
+        assert_eq!(&arr[8..12], &oid::INT4.to_be_bytes());
+    }
+
+    #[test]
+    fn binary_array_and_uuid_params_round_trip() {
+        let (_tc, mut s) = setup();
+        let rows = run_raw(
+            &mut s,
+            "SELECT $1::int4[], $2::uuid, $3::numeric",
+            &[],
+            &[Format::Binary; 3],
+            &[
+                Some(&{
+                    let mut v = Vec::new();
+                    for x in [1i32, 1, 23, 2, 1, 4, 7, -1] {
+                        v.extend_from_slice(&x.to_be_bytes());
+                    }
+                    v
+                }),
+                Some(&[0xab; 16]),
+                Some(&[0, 1, 0xff, 0xff, 0, 0, 0, 1, 0x13, 0x88]),
+            ],
+            &[Format::Text, Format::Binary, Format::Text],
+        );
+        let col = |i: usize| String::from_utf8(rows[0][i].clone().expect("not null"));
+        assert_eq!(col(0).unwrap(), "{7,NULL}");
+        // uuid のテキスト出力は型の担当が入れるまで NULL なので、バイナリで往復を確かめる。
+        assert_eq!(rows[0][1].as_deref(), Some(&[0xab; 16][..]));
+        assert_eq!(col(2).unwrap(), "0.5");
+    }
+
+    #[test]
+    fn parameters_in_dml_returning_and_subqueries() {
+        let (_tc, mut s) = setup();
+        simple(&mut s, "CREATE TABLE u (a int, b text)");
+        let rows = run_raw(
+            &mut s,
+            "INSERT INTO u VALUES ($1, $2)",
+            &[],
+            &[],
+            &[Some(b"5"), Some(b"x")],
+            &[],
+        );
+        assert!(rows.is_empty());
+        let rows = run_raw(
+            &mut s,
+            "SELECT a, b FROM u",
+            &[],
+            &[],
+            &[],
+            &[Format::Binary, Format::Text],
+        );
+        assert_eq!(
+            rows,
+            [vec![Some(5i32.to_be_bytes().to_vec()), Some(b"x".to_vec())]]
+        );
+        let rows = run_raw(
+            &mut s,
+            "SELECT a FROM u WHERE a = (SELECT max(a) FROM u WHERE b = $1) OR $2::int = 0",
+            &[],
+            &[],
+            &[Some(b"x"), Some(b"1")],
+            &[],
+        );
+        assert_eq!(rows, [vec![Some(b"5".to_vec())]]);
+        let rows = run_raw(
+            &mut s,
+            "UPDATE u SET a = a + $1 WHERE b = $2",
+            &[],
+            &[],
+            &[Some(b"3"), Some(b"x")],
+            &[],
+        );
+        assert!(rows.is_empty());
+        let rows = run_raw(&mut s, "SELECT a FROM u", &[], &[], &[], &[]);
+        assert_eq!(rows, [vec![Some(b"8".to_vec())]]);
     }
 }

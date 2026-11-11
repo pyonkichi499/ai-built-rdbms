@@ -228,6 +228,8 @@ struct Output {
     notices: Vec<Notice>,
     columns: Option<Vec<ColumnDesc>>,
     rows: Vec<Vec<Option<String>>>,
+    /// Extended Query の結果にバイナリの列があるとき `rows` の代わりに入る（符号化済み）。
+    raw_rows: Option<Vec<Vec<Option<Vec<u8>>>>>,
 }
 
 /// `exec_statement` の結果。`Tag` はコマンドタグ、`CopyIn` は `COPY FROM STDIN` の開始

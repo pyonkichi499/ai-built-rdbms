@@ -164,10 +164,15 @@ impl<'a> Evaluator<'_, 'a> {
                 Err(Error::internal("aggregate expression in a physical plan"))
             }
             // M5: $n は XQ-2 が `ExecCtx.bind_params` から読む。配列の 4 変種は TY が `eval_array` を呼ぶ。
-            ExprKind::ExternParam(i) => Err(Error::internal(format!(
-                "bind parameter ${} is not available yet",
-                u32::from(*i) + 1
-            ))),
+            ExprKind::ExternParam(i) => match &self.env {
+                Env::Full(c) => c.bind_params.get(usize::from(*i)).cloned().ok_or_else(|| {
+                    Error::internal(format!("there is no parameter ${}", u32::from(*i) + 1))
+                }),
+                Env::Const(_) => Err(Error::internal(format!(
+                    "bind parameter ${} in a constant context",
+                    u32::from(*i) + 1
+                ))),
+            },
             ExprKind::ArrayCtor { .. }
             | ExprKind::ArraySubscript { .. }
             | ExprKind::ArrayCoerce { .. }

@@ -140,3 +140,11 @@ pgbench / psql / COPY のクライアント互換。設計は `spec/design/m4/`�
 - 付随して直したこと: `LockRows` を実行器に結線（`SELECT ... FOR UPDATE` が行ロックを取っていなかった）、ロック句つき SELECT の XID 割り当てと読み取り専用の 25006、`DeleteExec` の待ち・EvalPlanQual・RR の 40001（`Deleted` は RC で行を飛ばす）。詳細は QUESTIONS.md の M5-RR-Q1〜Q5。
 - 確認結果: `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --workspace` すべて通過（yuzhu-core lib 2472 件、新規 `tests/repeatable_read.rs` 10 件、`stress s0_mixed` を含む）。`tests/slt/m1`〜`m4` と `m5/rr` は pg が 258 中 258 通過、yuzhu が 258 中 253 通過（残り 5 件は RETURNING・VACUUM FULL・search_path の権限・日時演算子・その後始末で、変更前の HEAD でも失敗する。変更前は 8 件失敗）。isolation（`--blocking-detection timeout`）は yuzhu が 26 中 17 通過、`lost-update`・`write-skew-rr`・`rr-update-conflict`・`epq-single`・`lock-strength-matrix` を含む。残りの失敗は QUESTIONS.md の末尾に列挙。
 - 未対応: `isolation` の既定の判定（`pg_isolation_test_session_is_blocked` を `$n` つきで準備する）は `$n` パラメータ未対応で動かない。SAVEPOINT、RETURNING、`$n` とバイナリ形式、簡易削除は M5 の残り。
+
+## M5: Extended Query の `$n` とバイナリ形式（2026-11-08 JST）
+
+- Parse が `analyze_with_params` で `$n` の型を推論し（42P18 / 42P08）、Bind がテキストとバイナリの値を `Datum` にして `BindState`（型・値・結果の形式）に持つ。Execute の間は `ExtStore::cur` に載せ、`StmtEnv` が解析（`$n` の型）と実行器（`ExecEnv::bind_params` → `ExprKind::ExternParam` の評価）へ渡す。SELECT・INSERT・UPDATE・DELETE・副問い合わせ・LIMIT/OFFSET の `$n` が動く。
+- 結果のバイナリ形式は `row_raw`（`OneSelect` と、保存して返す `Stored` の両方）。`types/binary.rs` に numeric・bpchar・bytea・uuid・regnamespace・1 次元配列（要素にバイナリがある型）の send/recv を足した（日付時刻・整数・浮動小数・text 系は既存）。
+- 準備済み文の鍵（カタログ世代など）が変わっていたら Bind / Describe / Execute が解析し直す（`check_fresh`）。`$n` の型と結果の列が変わっていたら 0A000 `cached plan must not change result type`。
+- 確認: isolation の既定の判定（`--blocking-detection pg`）が動く（`--protocol simple` / `extended` とも 26 件中 18 件 ok。残る 8 件は deadlock の ROLLBACK 順・FK・RETURNING・一意検査の待ち・ALTER ADD COLUMN・vacuum の TID で、`$n` とは無関係）。tokio-postgres 互換（`tests/compat/drivers/tokio-postgres`）の C2（バイナリ往復）は time・interval・text[] を除いて通る。
+- 未対応: SQL の `PREPARE` / `EXECUTE` / `DEALLOCATE` / `DISCARD` と `pg_prepared_statements`（XQ-5。`tests/slt/m5/extended/*.slt` と tokio-postgres の C3 が要る）、RETURNING（C2-infer）、time / interval 型、text[] などの配列型（`is_supported_type` が int4[] だけ）、uuid のテキスト入出力、COPY の Extended 経由（XQ-6）。

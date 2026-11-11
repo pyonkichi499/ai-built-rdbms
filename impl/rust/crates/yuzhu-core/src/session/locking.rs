@@ -85,6 +85,7 @@ impl Session {
             deadlock_timeout: self.settings.deadlock_timeout(),
             interrupts: &interrupts,
         };
+        let portal_params = self.ext.cur.clone();
         let env = StmtEnv {
             cluster,
             db,
@@ -102,6 +103,7 @@ impl Session {
             wait: &wait,
             role: &self.role,
             password: self.settings.password_policy(),
+            params: portal_params.as_deref(),
         };
         let r = f(&mut self.txn, &env)?;
         let changed = runtime.changed.into_inner();
@@ -143,15 +145,44 @@ pub(super) struct StmtEnv<'a> {
     pub(super) wait: &'a lock::WaitCtl<'a>,
     pub(super) role: &'a RoleRow,
     pub(super) password: PasswordPolicy,
+    /// Extended Query の `$n` の型と値と結果の形式。Simple Query では `None`。
+    pub(super) params: Option<&'a extended::BindState>,
 }
 
 /// Rows (as text) and the affected-row count of one run.
 pub(super) struct RunResult {
     pub(super) rows: Vec<Vec<Option<String>>>,
+    /// 結果にバイナリの列があるとき、`rows` の代わりに出す行（列ごとの形式で符号化済み）。
+    pub(super) raw_rows: Option<Vec<Vec<Option<Vec<u8>>>>>,
+    /// 実行器が返した行数。
+    pub(super) count: usize,
     pub(super) affected: u64,
 }
 
 impl StmtEnv<'_> {
+    /// 文を解析する。Extended Query のポータルの中なら、`$n` を Parse で確定した型で解く。
+    pub(super) fn analyze(&self, stmt: &Statement) -> Result<BoundStatement> {
+        match self.params {
+            Some(p) => crate::analyzer::analyze_with_params(stmt, self.catalog, &p.types)
+                .map(|(bound, _)| bound),
+            None => crate::analyzer::analyze(stmt, self.catalog),
+        }
+    }
+
+    /// 結果の `index` 列目の形式。
+    pub(super) fn result_format(&self, index: usize) -> Format {
+        self.params
+            .and_then(|p| p.result_formats.get(index))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// 結果のどれかの列がバイナリか。
+    pub(super) fn any_binary_result(&self) -> bool {
+        self.params
+            .is_some_and(|p| p.result_formats.contains(&Format::Binary))
+    }
+
     pub(super) fn fold_constants(&self, bound: &mut BoundStatement) -> Result<()> {
         planner::check_constant_exprs(
             bound,
@@ -201,6 +232,7 @@ impl StmtEnv<'_> {
                 backend: self.backend,
                 ctl: self.wait,
             }),
+            bind_params: self.params.map_or(&[], |b| b.values.as_slice()),
         }
     }
 
@@ -226,14 +258,26 @@ impl StmtEnv<'_> {
             .collect();
         let mut exec = build_executor(query, instr);
         let mut ctx = ExecCtx::new(self.exec_env(instr), txn, query);
+        let binary = self.any_binary_result();
         let mut rows = Vec::new();
+        let mut raw_rows = Vec::new();
+        let mut count = 0;
         while let Some(row) = exec.next(&mut ctx)? {
+            count += 1;
             if returns_rows {
-                rows.push(row_text(&row, &types, self.type_env)?);
+                if binary {
+                    raw_rows.push(row_raw(&row, &types, self.type_env, |i| {
+                        self.result_format(i)
+                    })?);
+                } else {
+                    rows.push(row_text(&row, &types, self.type_env)?);
+                }
             }
         }
         Ok(RunResult {
             rows,
+            raw_rows: binary.then_some(raw_rows),
+            count,
             affected: exec.rows_affected(),
         })
     }

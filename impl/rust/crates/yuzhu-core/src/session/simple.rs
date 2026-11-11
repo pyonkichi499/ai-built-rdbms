@@ -381,7 +381,7 @@ impl Session {
     ) -> Result<ExecOutcome> {
         let bound = match stmt {
             Statement::Copy(c) => BoundStatement::Copy(copy::analyze_copy(env.catalog, c)?),
-            other => analyzer::analyze(other, env.catalog)?,
+            other => env.analyze(other)?,
         };
         match bound {
             BoundStatement::Checkpoint => Err(Error::internal(
@@ -433,9 +433,10 @@ impl Session {
                 out.columns = returns_rows.then(|| column_descs(&query.output, env.catalog));
                 let run = env.run(txn, &query, returns_rows, None)?;
                 out.rows = run.rows;
+                out.raw_rows = run.raw_rows;
                 let n = run.affected;
                 Ok(ExecOutcome::Tag(match bound {
-                    BoundStatement::Select(_) => format!("SELECT {}", out.rows.len()),
+                    BoundStatement::Select(_) => format!("SELECT {}", run.count),
                     BoundStatement::Insert(_) => format!("INSERT 0 {n}"),
                     BoundStatement::Update(_) => format!("UPDATE {n}"),
                     BoundStatement::Delete(_) => format!("DELETE {n}"),
@@ -699,6 +700,31 @@ pub(super) fn row_text(
         .take(types.len())
         .zip(types)
         .map(|(d, ty)| io::try_output_text_env(d, *ty, env))
+        .collect()
+}
+
+/// `row_text` のバイナリ対応版。`format(i)` が Binary の列は `*_send` の形式、それ以外はテキストの UTF-8。
+pub(super) fn row_raw(
+    row: &[Datum],
+    types: &[SqlType],
+    env: &TypeEnv<'_>,
+    format: impl Fn(usize) -> Format,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    row.iter()
+        .take(types.len())
+        .zip(types)
+        .enumerate()
+        .map(|(i, (d, ty))| {
+            if format(i) == Format::Binary {
+                if d.is_null() {
+                    Ok(None)
+                } else {
+                    crate::types::binary::binary_send(d, *ty).map(Some)
+                }
+            } else {
+                Ok(io::try_output_text_env(d, *ty, env)?.map(String::into_bytes))
+            }
+        })
         .collect()
 }
 
