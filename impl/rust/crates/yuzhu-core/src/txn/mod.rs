@@ -13,7 +13,9 @@ pub mod xact_wal;
 #[cfg(test)]
 mod lock_rules;
 
-pub use self::manager::{BarrierRead, BarrierWrite, GateWrite, Transaction, TxnManager, XidGuard};
+pub use self::manager::{
+    BarrierRead, BarrierWrite, GateWrite, SubXact, Transaction, TxnManager, XidGuard,
+};
 pub use self::multixact::LockTupleMode;
 pub use self::proc_array::ProcArray;
 pub use self::snapshot::RegisteredSnapshot;
@@ -74,13 +76,18 @@ pub struct Snapshot {
     /// invisible.
     pub curcid: CommandId,
     pub own_xid: Option<Xid>,
+    /// XIDs of the own transaction's live subtransactions (sorted): the ones
+    /// that were not rolled back. `own_xid` is the top-level XID.
+    pub own_subs: Vec<Xid>,
 }
 
 impl Snapshot {
-    /// Whether `x` is the XID of the transaction this snapshot belongs to.
-    /// Visibility code uses this instead of comparing with `own_xid` (D2).
+    /// Whether `x` is the XID of the transaction this snapshot belongs to, or
+    /// of one of its live subtransactions. Visibility code uses this instead
+    /// of comparing with `own_xid` (D2).
     pub fn is_own(&self, x: Xid) -> bool {
         self.own_xid == Some(x)
+            || (!self.own_subs.is_empty() && self.own_subs.binary_search(&x).is_ok())
     }
 
     /// The `SnapshotAny` convention (`xmin == xmax == INVALID`): every tuple
@@ -102,11 +109,14 @@ mod tests {
             xip: vec![],
             curcid: 0,
             own_xid: None,
+            own_subs: vec![],
         };
         assert!(!s.is_own(Xid(7)));
         s.own_xid = Some(Xid(7));
         assert!(s.is_own(Xid(7)));
         assert!(!s.is_own(Xid(8)));
+        s.own_subs = vec![Xid(9), Xid(11)];
+        assert!(s.is_own(Xid(11)) && !s.is_own(Xid(10)));
     }
 
     #[test]

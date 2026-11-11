@@ -230,7 +230,7 @@ const C2 = [
     }
     return 'commit / rollback / RR / 可視性';
   });
-  await knownDifference('C4-savepoint', 'KD-4', ['0A000'], async () => {
+  await scenario('C4-savepoint', async () => {
     const c = await connect();
     try {
       await c.query(`drop table if exists ${T}_4s`);

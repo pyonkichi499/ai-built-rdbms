@@ -27,8 +27,14 @@ struct ProcState {
     next_xid: Xid,
     /// XIDs below this are covered by the value recorded in the control file.
     xid_limit: Xid,
-    /// Running transactions (those that hold an XID).
+    /// Running transactions (those that hold an XID), subtransactions
+    /// included.
     running: BTreeSet<Xid>,
+    /// Live subtransaction XID -> its top-level XID. A subtransaction that
+    /// was rolled back is removed (it is a plain aborted XID again).
+    sub_top: BTreeMap<Xid, Xid>,
+    /// Top-level XID -> its live subtransaction XIDs (ascending).
+    subs: BTreeMap<Xid, Vec<Xid>>,
     /// `xmin` of each registered snapshot -> how many are registered.
     snap_xmins: BTreeMap<Xid, u32>,
     /// Mutation switch (`DebugKnobs::vacuum_ignore_registered_snapshots`).
@@ -86,6 +92,8 @@ impl ProcArray {
                 next_xid: next,
                 xid_limit: xid_limit.max(next),
                 running: BTreeSet::new(),
+                sub_top: BTreeMap::new(),
+                subs: BTreeMap::new(),
                 snap_xmins: BTreeMap::new(),
                 ignore_registered: false,
             }),
@@ -137,6 +145,10 @@ impl ProcArray {
     }
 
     fn build_snapshot(p: &ProcState, own: Option<Xid>, curcid: CommandId) -> Snapshot {
+        let own_subs = own
+            .and_then(|top| p.subs.get(&top))
+            .cloned()
+            .unwrap_or_default();
         Snapshot {
             xmin: p.snapshot_xmin(),
             xmax: p.next_xid,
@@ -144,11 +156,25 @@ impl ProcArray {
                 .running
                 .iter()
                 .copied()
-                .filter(|x| Some(*x) != own)
+                .filter(|x| Some(*x) != own && own_subs.binary_search(x).is_err())
                 .collect(),
             curcid,
             own_xid: own,
+            own_subs,
         }
+    }
+
+    /// The live (not rolled back) subtransaction XIDs of the top-level
+    /// transaction `top`, ascending.
+    pub fn live_subs(&self, top: Xid) -> Vec<Xid> {
+        self.state().subs.get(&top).cloned().unwrap_or_default()
+    }
+
+    /// The top-level XID that `x` belongs to: `x` itself unless it is a live
+    /// subtransaction. Two XIDs of one transaction have the same `top_of`.
+    pub fn top_of(&self, x: Xid) -> Xid {
+        let p = self.state();
+        p.sub_top.get(&x).copied().unwrap_or(x)
     }
 
     /// Computes a snapshot and registers it in one step under `P` (LK-D8).
@@ -229,7 +255,39 @@ impl ProcArray {
         clog: &Clog,
         control: &ControlFileHandle,
     ) -> Result<Xid> {
+        self.assign_inner(backend, locks, clog, control, None)
+    }
+
+    /// Like [`assign`](Self::assign) for a subtransaction of the running
+    /// top-level transaction `top`.
+    pub(crate) fn assign_sub(
+        &self,
+        backend: BackendId,
+        top: Xid,
+        locks: &LockManager,
+        clog: &Clog,
+        control: &ControlFileHandle,
+    ) -> Result<Xid> {
+        self.assign_inner(backend, locks, clog, control, Some(top))
+    }
+
+    fn assign_inner(
+        &self,
+        backend: BackendId,
+        locks: &LockManager,
+        clog: &Clog,
+        control: &ControlFileHandle,
+        parent: Option<Xid>,
+    ) -> Result<Xid> {
         let mut p = lock(&self.inner)?;
+        if let Some(top) = parent
+            && !p.running.contains(&top)
+        {
+            return Err(Error::internal(format!(
+                "top-level transaction {} is not running, cannot add a subtransaction",
+                top.0
+            )));
+        }
         if p.next_xid >= p.xid_limit {
             let new_limit = p.xid_limit.0.max(p.next_xid.0) + XID_PREFETCH;
             control.update(|c| c.next_xid = c.next_xid.max(new_limit))?;
@@ -252,6 +310,10 @@ impl ProcArray {
         }
         p.next_xid = Xid(xid.0 + 1);
         p.running.insert(xid);
+        if let Some(top) = parent {
+            p.sub_top.insert(xid, top);
+            p.subs.entry(top).or_default().push(xid);
+        }
         Ok(xid)
     }
 
@@ -268,8 +330,36 @@ impl ProcArray {
             ))
             .with_severity(Severity::Panic));
         }
+        if let Some(top) = p.sub_top.get(&xid).copied() {
+            // A subtransaction ends on its own (ROLLBACK TO); the top-level
+            // transaction is still running.
+            clog.set_status(xid, status)
+                .map_err(|e| e.with_severity(Severity::Panic))?;
+            p.running.remove(&xid);
+            p.sub_top.remove(&xid);
+            if let Some(v) = p.subs.get_mut(&top) {
+                v.retain(|s| *s != xid);
+                if v.is_empty() {
+                    p.subs.remove(&top);
+                }
+            }
+            self.advance_hint(&p);
+            return Ok(());
+        }
+        // A top-level transaction takes its live subtransactions with it
+        // (the same status), all inside `P`.
+        let subs = p.subs.get(&xid).cloned().unwrap_or_default();
+        for s in &subs {
+            clog.set_status(*s, status)
+                .map_err(|e| e.with_severity(Severity::Panic))?;
+        }
         clog.set_status(xid, status)
             .map_err(|e| e.with_severity(Severity::Panic))?;
+        for s in &subs {
+            p.running.remove(s);
+            p.sub_top.remove(s);
+        }
+        p.subs.remove(&xid);
         p.running.remove(&xid);
         self.advance_hint(&p);
         Ok(())

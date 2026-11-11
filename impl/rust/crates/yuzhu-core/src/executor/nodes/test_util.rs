@@ -216,6 +216,7 @@ impl TableStore for FakeStore {
             xip: vec![],
             curcid: 0,
             own_xid: None,
+            own_subs: Vec::new(),
         };
         Ok(HeapScan::from_tuples(
             rel.clone(),
@@ -440,6 +441,7 @@ impl Fixture {
                 xip: vec![],
                 curcid: 0,
                 own_xid: Some(Xid(3)),
+                own_subs: Vec::new(),
             },
             session: session(),
             interrupts: InterruptFlag::default(),

@@ -267,7 +267,7 @@ git diff tests/slt
 ```sh
 # 1. SQL テスト（m1〜m3）
 tests/run.sh --target pg                                   # PostgreSQL 17 で期待値を確認
-tests/run.sh --target yuzhu                                # yuzhu（m3/txn/savepoint_unsupported.slt は yuzhu 専用）
+tests/run.sh --target yuzhu                                # yuzhu
 
 # 2. クラッシュをまたぐテスト（フェーズの間で kill -9 → 同じデータディレクトリで起動）
 tests/run.sh --target pg --restart --crash tests/restart/m3

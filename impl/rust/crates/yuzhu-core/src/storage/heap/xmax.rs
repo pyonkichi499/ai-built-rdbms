@@ -158,10 +158,18 @@ pub struct XmaxEnv<'a> {
     pub me: Xid,
     /// `xid_state(x) == Running`.
     pub is_running: &'a dyn Fn(Xid) -> bool,
+    /// Whether `x` is an XID of our own transaction (the top-level XID or a
+    /// live subtransaction), `me` excluded.
+    pub is_mine: &'a dyn Fn(Xid) -> bool,
     pub multi: &'a MultiXactTable,
 }
 
 impl XmaxEnv<'_> {
+    /// `me` or another XID of our own transaction.
+    fn is_own(&self, x: Xid) -> bool {
+        x == self.me || (self.is_mine)(x)
+    }
+
     fn alive(&self, x: Xid) -> bool {
         x == self.me || (self.is_running)(x)
     }
@@ -260,6 +268,23 @@ pub fn plan_lock(h: &TupleHeader, req: LockTupleMode, env: &XmaxEnv<'_>) -> Resu
         } else {
             LockDecision::Write(write_single(h, me, req))
         }),
+        // The row is locked by another XID of our own transaction (a parent or
+        // a released subtransaction). Keep that lock in a MultiXact: it must
+        // survive a rollback of the current subtransaction.
+        XmaxState::Locker { xid, mode } if env.is_own(xid) => {
+            if rank(mode) >= rank(req) {
+                Ok(LockDecision::AlreadyHeld)
+            } else {
+                write_multi(
+                    h,
+                    env,
+                    &[
+                        MultiMember { xid, mode },
+                        MultiMember { xid: me, mode: req },
+                    ],
+                )
+            }
+        }
         XmaxState::Locker { xid, mode } => {
             if !env.alive(xid) {
                 Ok(LockDecision::Write(write_single(h, me, req)))
@@ -286,27 +311,34 @@ pub fn plan_lock(h: &TupleHeader, req: LockTupleMode, env: &XmaxEnv<'_>) -> Resu
             }
             MultiXactState::Live(members) => {
                 let mine = members.iter().find(|m| m.xid == me).map(|m| m.mode);
-                let others: Vec<MultiMember> =
-                    members.iter().copied().filter(|m| m.xid != me).collect();
-                let conflicting: Vec<Xid> = others
+                // The strongest lock any XID of our own transaction holds.
+                let own_best = members
                     .iter()
-                    .filter(|m| tuple_lock_conflicts(m.mode, req))
+                    .filter(|m| env.is_own(m.xid))
+                    .map(|m| m.mode)
+                    .reduce(stronger);
+                let conflicting: Vec<Xid> = members
+                    .iter()
+                    .filter(|m| !env.is_own(m.xid) && tuple_lock_conflicts(m.mode, req))
                     .map(|m| m.xid)
                     .collect();
                 if !conflicting.is_empty() {
                     return Ok(LockDecision::Wait {
                         xids: sorted_unique(conflicting),
-                        i_am_member: mine.is_some(),
+                        i_am_member: own_best.is_some(),
                     });
                 }
-                if mine.is_some_and(|m| rank(m) >= rank(req)) {
+                if own_best.is_some_and(|m| rank(m) >= rank(req)) {
                     return Ok(LockDecision::AlreadyHeld);
                 }
                 let new_mode = mine.map_or(req, |m| stronger(m, req));
-                if others.is_empty() {
+                // Everyone else stays, including the locks of our other
+                // subtransaction levels.
+                let mut new_members: Vec<MultiMember> =
+                    members.iter().copied().filter(|m| m.xid != me).collect();
+                if new_members.is_empty() {
                     return Ok(LockDecision::Write(write_single(h, me, new_mode)));
                 }
-                let mut new_members = others;
                 new_members.push(MultiMember {
                     xid: me,
                     mode: new_mode,
@@ -314,7 +346,7 @@ pub fn plan_lock(h: &TupleHeader, req: LockTupleMode, env: &XmaxEnv<'_>) -> Resu
                 write_multi(h, env, &new_members)
             }
         },
-        XmaxState::Updater { xid, .. } if xid == me => Err(Error::internal(
+        XmaxState::Updater { xid, .. } if env.is_own(xid) => Err(Error::internal(
             "plan_lock: row was updated by the current transaction",
         )),
         // The caller (`satisfies_update`) has already turned a committed
@@ -335,12 +367,11 @@ pub fn plan_lock(h: &TupleHeader, req: LockTupleMode, env: &XmaxEnv<'_>) -> Resu
 /// Whether UPDATE / DELETE may overwrite xmax (conflicts with every other
 /// running holder, D6). `Proceed` means the caller may write while holding the latch.
 pub fn plan_update(h: &TupleHeader, env: &XmaxEnv<'_>) -> Result<UpdateDecision> {
-    let me = env.me;
     let wait = |xids: Vec<Xid>, i_am_member| UpdateDecision::Wait { xids, i_am_member };
     match decode_xmax(h)? {
         XmaxState::None => Ok(UpdateDecision::Proceed),
-        XmaxState::Locker { xid, .. } if xid == me => Ok(UpdateDecision::Proceed),
-        XmaxState::Locker { xid, .. } | XmaxState::Updater { xid, .. } if xid == me => {
+        XmaxState::Locker { xid, .. } if env.is_own(xid) => Ok(UpdateDecision::Proceed),
+        XmaxState::Locker { xid, .. } | XmaxState::Updater { xid, .. } if env.is_own(xid) => {
             // Unreachable for Locker (handled above); an own updater is a caller bug.
             Err(Error::internal(
                 "plan_update: row was already updated by the current transaction",
@@ -356,8 +387,12 @@ pub fn plan_update(h: &TupleHeader, env: &XmaxEnv<'_>) -> Result<UpdateDecision>
         XmaxState::LockerMulti(id) => match env.expand(id) {
             MultiXactState::Dead => Ok(UpdateDecision::Proceed),
             MultiXactState::Live(members) => {
-                let i_am_member = members.iter().any(|m| m.xid == me);
-                let others: Vec<Xid> = members.iter().map(|m| m.xid).filter(|x| *x != me).collect();
+                let i_am_member = members.iter().any(|m| env.is_own(m.xid));
+                let others: Vec<Xid> = members
+                    .iter()
+                    .map(|m| m.xid)
+                    .filter(|x| !env.is_own(*x))
+                    .collect();
                 if others.is_empty() {
                     Ok(UpdateDecision::Proceed)
                 } else {
@@ -483,6 +518,7 @@ mod tests {
             f(&XmaxEnv {
                 me: ME,
                 is_running: &is_running,
+                is_mine: &|_| false,
                 multi: &self.multi,
             })
         }

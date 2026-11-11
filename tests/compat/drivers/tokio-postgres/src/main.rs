@@ -397,14 +397,30 @@ async fn c4() -> Res {
     Ok("commit / rollback / Drop".into())
 }
 
-async fn c4_nested() -> Res<()> {
+async fn c4_nested() -> Res {
     let mut c = connect().await?;
+    c.batch_execute(&format!(
+        "drop table if exists {TABLE}_nested; create table {TABLE}_nested (id int4 primary key)"
+    ))
+    .await?;
     let mut tx = c.transaction().await?;
-    let sp = tx.transaction().await?; // SAVEPOINT
-    sp.query("select 1", &[]).await?;
-    sp.commit().await?;
-    tx.rollback().await?;
-    Ok(())
+    tx.execute(&format!("insert into {TABLE}_nested values (1)"), &[])
+        .await?;
+    let mut sp = tx.transaction().await?; // SAVEPOINT
+    sp.execute(&format!("insert into {TABLE}_nested values (2)"), &[])
+        .await?;
+    sp.rollback().await?; // ROLLBACK TO SAVEPOINT
+    tx.commit().await?;
+    let n: i64 = c
+        .query_one(&format!("select count(*) from {TABLE}_nested"), &[])
+        .await?
+        .get(0);
+    c.batch_execute(&format!("drop table {TABLE}_nested"))
+        .await?;
+    if n != 1 {
+        return Err(format!("savepoint: {n} rows").into());
+    }
+    Ok("入れ子の transaction() = SAVEPOINT / ROLLBACK TO".into())
 }
 
 // ------------------------------------------------------------ C5
@@ -694,7 +710,7 @@ async fn main() {
     scenario("C8", c8()).await;
     scenario("C9", c9()).await;
     scenario("C10", c10()).await;
-    known_difference("C4-nested", "KD-4", &["0A000"], c4_nested()).await;
+    scenario("C4-nested", c4_nested()).await;
     known_difference("C-copy", "XQ-6", &["0A000"], copy_kd()).await;
     std::process::exit(if FAILED.load(Ordering::SeqCst) { 1 } else { 0 });
 }

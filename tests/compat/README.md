@@ -37,7 +37,7 @@ tests/compat/run.sh --target yuzhu --port 5432  --suite drivers --driver psycopg
   **同じコードを PostgreSQL 17 に流して全部通ること**が先（`--target pg`）。
 - KD（既知の未対応）に当たるシナリオは、`--target yuzhu` では指定の SQLSTATE で失敗することを期待して `KD` と表示し、
   `--target pg` では成功を期待する。yuzhu で成功してしまったら FAIL（M6 などで解消したら期待を反転する）。
-  現在の KD シナリオ: `C6`（psycopg の名前つきカーソル。KD-22）、`C4-nested`（入れ子のトランザクション = SAVEPOINT。KD-4）、
+  現在の KD シナリオ: `C6`（psycopg の名前つきカーソル。KD-22）、
   `C-copy`（COPY。XQ-6 が入るまで 0A000）。
 - 依存は固定版: tokio-postgres は `drivers/tokio-postgres/Cargo.lock`（`cargo --locked`。独立した Cargo プロジェクトで、yuzhu のワークスペースには入れない）、
   psycopg は `drivers/psycopg/uv.lock`（`uv run --frozen`。Python 3.13、`psycopg[binary]==3.2.13`）。

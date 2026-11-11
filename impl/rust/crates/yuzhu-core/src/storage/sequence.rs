@@ -1191,6 +1191,7 @@ mod tests {
             xip: vec![],
             curcid: 0,
             own_xid: None,
+            own_subs: Vec::new(),
         };
         let mut scan = r.ts.heap().begin_scan(&rel, &snap).unwrap();
         let t = r.ts.heap().scan_next(&mut scan).unwrap().unwrap();

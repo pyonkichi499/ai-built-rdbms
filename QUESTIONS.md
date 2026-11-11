@@ -350,3 +350,16 @@
   - `DeleteExec` は待ちも EvalPlanQual も RR の 40001 も無く、並行更新に当たると XX000 だった。`delete_row`（待ち・FK の after_delete）を使い、RC は最新版をロックして `recheck` を評価し直し、RR は 40001 にする。`Deleted`（相手が先に削除）は RC では行を飛ばす（以前は XX000。planner の単体テスト `self_modified_rows` の期待を直した）。
 - **M5-RR-Q5 `tests/slt/m5/rr/rr_two_conn.slt` の `UPDATE ... RETURNING id`（0 行）は RETURNING 未実装のため `statement ok` の UPDATE に変えた。** pg でも結果は同じ。RETURNING 実装後に戻してもよい。
 - **残っている失敗（RR の対象外）**: `isolation` の `deadlock-*` `for-update-nowait-skip` `lock-table-queue` `idle-session-lock-release`（timeout 判定の揺れ、RETURNING、ALTER ADD COLUMN）、`unique-wait` `index-unique-wait`（一意検査の待ちが未配線）、`fk-parent-delete-race`（FK の DDL）、`vacuum-line-pointer-reuse`。`slt/m5/rowlock` の `for_key_share`（KD-1）、`for_update_errors` `for_update_limit_order`（サブクエリ内の FOR UPDATE）。`--blocking-detection pg`（既定）は `$n` パラメータ未対応で動かないので `timeout` で実行した。
+
+## M5: SAVEPOINT の実装で決めたこと（推奨案で進めた。設計は `spec/design/m5/11-savepoint.md`）
+
+- **M5-SP-Q1 SAVEPOINT を M5 で実装した（M5-Q1 / D2 / D50 を覆す）。** サブトランザクションは自前の XID を持ち、XID はそのレベルの最初の書き込み（行ロックを含む）で採番する。COMMIT レコードにコミットするサブの XID を全部載せる（`XactRecord` の予約欄を `nsubs` に使用。旧形式 = 0 と互換。ディスク形式の拡張なので承認事項に準ずる）。
+- **M5-SP-Q2 自分の判定は 2 本立て。** MVCC は `Snapshot.own_subs`、dirty / classify / 行ロックは `RunningXids::top_of`（ProcArray の sub → top 表）。
+- **M5-SP-Q3 ROLLBACK TO はリレーションロックを解放しない（最上位の終了まで持つ）。** PostgreSQL は中断したレベルで取ったロックを解放する。安全側の差（KD-4）。
+- **M5-SP-Q4 親が行ロックした行を、サブトランザクションが UPDATE / DELETE して ROLLBACK TO すると、親の行ロックが外れる。** MultiXact に更新者を入れない（D6）ため。FOR SHARE / FOR UPDATE 同士の昇格は MultiXact で保つ（slt `two_conn`、isolation `savepoint-wait` で PG と一致を確認）。
+- **M5-SP-Q5 RELEASE されたレベルの XID ロックは、それを含むレベルが ROLLBACK TO されても最上位の終了まで持つ。** 実機の PostgreSQL がそうなる（待ち手は入れ子の外側へ戻っても動かない）ので合わせた。
+- **M5-SP-Q6 サブトランザクションの XID を持つ数の上限は 1 トランザクション 32768（超えると 54000）。** COMMIT レコード（1MiB 上限）に全部載せるため。`MAX_RELS_PER_RECORD` はその分小さくなった。
+- **M5-SP-Q7 Extended Query のポータルはサブトランザクションを意識しない**（トランザクション終了で破棄）。カーソルがないので影響は小さい。
+- **M5-SP-Q8 isolation の `savepoint-wait` から、一意検査の待ちの permutation を外した。** 一意検査の待ちが実行器に未配線（`unique-wait` と同じ既知の失敗）のため。配線後に足すこと。
+- **M5-SP-Q9 FOREIGN KEY の DDL が未実装なので、FK と SAVEPOINT の組み合わせの slt は入れていない。** FK が入ったら「ROLLBACK TO した親の行は子から参照できない」「RELEASE した子の行が親の削除を止める」を足す。
+- **M5-SP-Q10 `--protocol extended` の slt は yuzhu がバイナリ形式未対応のため未確認。** simple では yuzhu / pg とも通る。

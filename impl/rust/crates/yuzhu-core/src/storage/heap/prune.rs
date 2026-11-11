@@ -38,6 +38,12 @@ pub trait RunningXids: std::fmt::Debug + Send + Sync {
     fn oldest_xmin(&self) -> Xid;
     /// `oldest_xmin` の下限の写し。ロックなし。単調に増える。
     fn oldest_xmin_hint(&self) -> Xid;
+    /// The top-level XID of `x` (`x` itself unless it is a live
+    /// subtransaction). Used to tell whether an XID belongs to the caller's
+    /// own transaction.
+    fn top_of(&self, x: Xid) -> Xid {
+        x
+    }
 }
 
 /// `ProcArray` の固有メソッドへの 1 行ずつの委譲（`m5/03` §4.1、LK-D28）。
@@ -56,6 +62,10 @@ impl RunningXids for ProcArray {
 
     fn oldest_xmin_hint(&self) -> Xid {
         ProcArray::oldest_xmin_hint(self)
+    }
+
+    fn top_of(&self, x: Xid) -> Xid {
+        ProcArray::top_of(self, x)
     }
 }
 
@@ -297,6 +307,7 @@ fn plan_freeze(
             let xenv = XmaxEnv {
                 me: Xid::INVALID,
                 is_running: &is_running,
+                is_mine: &|_| false,
                 multi: env.multixact,
             };
             lockers_all_finished(h, &xenv)?

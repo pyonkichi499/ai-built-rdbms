@@ -67,6 +67,7 @@ pub fn snapshot_any() -> Snapshot {
         xip: Vec::new(),
         curcid: CommandId::MAX,
         own_xid: None,
+        own_subs: Vec::new(),
     }
 }
 
@@ -2393,6 +2394,7 @@ pub(crate) mod test_env {
             xip: vec![],
             curcid: 100,
             own_xid: None,
+            own_subs: Vec::new(),
         }
     }
 

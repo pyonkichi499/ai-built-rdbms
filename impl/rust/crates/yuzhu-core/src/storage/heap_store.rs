@@ -263,9 +263,12 @@ impl HeapStore {
                     });
                 }
                 let running = |x: Xid| renv.procs.is_in_progress(x);
+                let my_top = renv.procs.top_of(w.xid);
+                let mine = |x: Xid| renv.procs.top_of(x) == my_top;
                 let xenv = XmaxEnv {
                     me: w.xid,
                     is_running: &running,
+                    is_mine: &mine,
                     multi: renv.multi,
                 };
                 Ok(match plan_update(hdr, &xenv)? {
@@ -779,9 +782,12 @@ impl TableStore for HeapStore {
             multi: renv.multi,
         };
         let running = |x: Xid| renv.procs.is_in_progress(x);
+        let my_top = renv.procs.top_of(w.xid);
+        let mine = |x: Xid| renv.procs.top_of(x) == my_top;
         let xenv = XmaxEnv {
             me: w.xid,
             is_running: &running,
+            is_mine: &mine,
             multi: renv.multi,
         };
         // Dropped last, after the latch and the pin.
@@ -952,6 +958,7 @@ impl TableStore for HeapStore {
             xip: Vec::new(),
             curcid: u32::MAX,
             own_xid: None,
+            own_subs: Vec::new(),
         };
         Ok(HeapScan::new(rel.clone(), any, nblocks))
     }
@@ -1076,6 +1083,7 @@ mod tests {
                 xip: vec![],
                 curcid,
                 own_xid: own.map(Xid),
+                own_subs: Vec::new(),
             }
         }
 

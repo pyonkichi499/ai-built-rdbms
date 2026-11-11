@@ -100,6 +100,12 @@ impl VisEnv<'_> {
     fn is_running(&self, x: Xid) -> bool {
         self.procs.is_in_progress(x)
     }
+
+    /// Whether `x` belongs to the same top-level transaction as `own` (the
+    /// caller's top-level or current subtransaction XID).
+    fn is_own(&self, own: Option<Xid>, x: Xid) -> bool {
+        own.is_some_and(|o| o == x || self.procs.top_of(o) == self.procs.top_of(x))
+    }
 }
 
 /// `HeapTupleSatisfiesUpdate` on the current state (`m5/02` §5.1).
@@ -168,7 +174,7 @@ pub fn satisfies_dirty_env(
     t: &TupleHeader,
     own: Option<Xid>,
 ) -> Result<DirtyResult> {
-    if !xmin_is_frozen(t) && own != Some(t.xmin) {
+    if !xmin_is_frozen(t) && !env.is_own(own, t.xmin) {
         match env.xid_state(t.xmin)? {
             XidState::Committed => {}
             XidState::Aborted => return Ok(DirtyResult::Invisible),
@@ -178,7 +184,7 @@ pub fn satisfies_dirty_env(
     if t.xmax_invalid() || xmax_is_lock_only(t) {
         return Ok(DirtyResult::Visible);
     }
-    if own == Some(t.xmax) {
+    if env.is_own(own, t.xmax) {
         return Ok(DirtyResult::Invisible);
     }
     Ok(match env.xid_state(t.xmax)? {
@@ -198,7 +204,7 @@ pub fn classify_env(
     xmax_lock_only: bool,
     own: Option<Xid>,
 ) -> Result<TupleState> {
-    if own != Some(xmin) {
+    if !env.is_own(own, xmin) {
         match env.xid_state(xmin)? {
             XidState::Committed => {}
             XidState::Aborted => return Ok(TupleState::InsertAborted),
@@ -208,7 +214,7 @@ pub fn classify_env(
     if xmax == Xid::INVALID || xmax_lock_only {
         return Ok(TupleState::Live);
     }
-    if own == Some(xmax) {
+    if env.is_own(own, xmax) {
         return Ok(TupleState::DeletedBySelf);
     }
     Ok(match env.xid_state(xmax)? {
@@ -356,6 +362,7 @@ mod tests {
             xip: xip.iter().map(|x| Xid(*x)).collect(),
             curcid,
             own_xid: own.map(Xid),
+            own_subs: Vec::new(),
         }
     }
 
@@ -384,6 +391,7 @@ mod tests {
             xip: Vec::new(),
             curcid: u32::MAX,
             own_xid: None,
+            own_subs: Vec::new(),
         };
         assert!(visible(&c, &tup(5, 0, 0, 0), &any).unwrap());
         assert!(visible(&c, &tup(6, 0, 0, 0), &any).unwrap());

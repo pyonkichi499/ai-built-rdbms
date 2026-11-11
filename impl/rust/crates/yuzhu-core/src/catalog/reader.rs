@@ -286,6 +286,7 @@ mod tests {
             xip: vec![],
             curcid: 100,
             own_xid: None,
+            own_subs: Vec::new(),
         }
     }
 

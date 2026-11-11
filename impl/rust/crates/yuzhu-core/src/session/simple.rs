@@ -180,24 +180,23 @@ impl Session {
         Ok(cluster.txn_manager().snapshot(self.txn.xid, self.txn.cid))
     }
 
-    #[allow(dead_code)] // XQ-2 が使う。
-    /// Takes the writer lock and an XID for a statement that writes (step 1 of
-    /// `m2.md` §5.2), unless this transaction has them already. `tag` names the
-    /// statement in the error of a read-only transaction (`25006`).
-    pub(super) fn assign_xid_for_write(&mut self, tag: &'static str) -> Result<()> {
-        if self.chars.read_only {
-            return Err(read_only_error(tag));
+    /// Gives the transaction the XIDs a statement that writes needs: the
+    /// top-level one on the first write, and the innermost SAVEPOINT level's
+    /// own XID on its first write (a subtransaction's XID is taken lazily).
+    pub(super) fn ensure_write_xids(&mut self, mgr: &Arc<TxnManager>) -> Result<()> {
+        if self.txn.guard.is_none() {
+            let (xid, guard) = mgr_begin_write(mgr, self.id)?;
+            self.txn.xid = Some(xid);
+            self.txn.guard = Some(guard);
         }
-        if self.txn.guard.is_some() {
-            return Ok(());
+        if let (Some(top), Some(level)) = (self.txn.xid, self.txn.subs.last_mut())
+            && level.xid.is_none()
+        {
+            let (xid, guard) = mgr.assign_sub_xid(BackendId(self.id), top)?;
+            level.xid = Some(xid);
+            self.txn.sub_guards.push(guard);
         }
-        let cluster = self.cluster()?;
-        Self::check_not_poisoned(&cluster)?;
-        let (xid, guard) = mgr_begin_write(cluster.txn_manager(), self.id)?;
-        self.txn.xid = Some(xid);
-        self.txn.guard = Some(guard);
-        // The cluster may have been poisoned while we waited for the lock.
-        Self::check_not_poisoned(&cluster)
+        Ok(())
     }
 
     #[allow(dead_code)] // XQ-2 が使う。
@@ -343,11 +342,9 @@ impl Session {
         if (write_tag.is_some() || locks_rows)
             && read_only_write.is_none()
             && !self.chars.read_only
-            && self.txn.guard.is_none()
+            && self.txn.needs_xid()
         {
-            let (xid, guard) = mgr_begin_write(&mgr, self.id)?;
-            self.txn.xid = Some(xid);
-            self.txn.guard = Some(guard);
+            self.ensure_write_xids(&mgr)?;
             // The cluster may have been poisoned while we waited for the lock.
             Self::check_not_poisoned(&cluster)?;
         }

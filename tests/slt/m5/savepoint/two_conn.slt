@@ -1,0 +1,356 @@
+# SAVEPOINT の 2 接続（待たない範囲。待つ試験は tests/isolation/specs/savepoint-*.spec）
+
+statement ok
+DROP TABLE IF EXISTS savepoint_two_conn_t
+
+statement ok
+CREATE TABLE savepoint_two_conn_t (id int PRIMARY KEY, v int)
+
+statement ok
+INSERT INTO savepoint_two_conn_t VALUES (1, 10), (2, 20), (3, 30)
+
+# --- コミットされるまで他の接続には見えない。コミット後は解放した分も見える ---
+connection a
+statement ok
+BEGIN
+
+connection a
+statement ok
+SAVEPOINT s1
+
+connection a
+statement ok
+INSERT INTO savepoint_two_conn_t VALUES (4, 40)
+
+connection a
+statement ok
+SAVEPOINT s2
+
+connection a
+statement ok
+INSERT INTO savepoint_two_conn_t VALUES (5, 50)
+
+connection a
+statement ok
+UPDATE savepoint_two_conn_t SET v = 11 WHERE id = 1
+
+connection a
+statement ok
+RELEASE s2
+
+connection a
+statement ok
+SAVEPOINT s3
+
+connection a
+statement ok
+INSERT INTO savepoint_two_conn_t VALUES (6, 60)
+
+connection a
+statement ok
+ROLLBACK TO s3
+
+connection b
+query II
+SELECT id, v FROM savepoint_two_conn_t ORDER BY id
+----
+1 10
+2 20
+3 30
+
+connection a
+statement ok
+COMMIT
+
+connection b
+query II
+SELECT id, v FROM savepoint_two_conn_t ORDER BY id
+----
+1 11
+2 20
+3 30
+4 40
+5 50
+
+# --- 取り消した更新 / 削除は他の接続を待たせない（古い版が見え、更新もできる） ---
+connection a
+statement ok
+BEGIN
+
+connection a
+statement ok
+SAVEPOINT s
+
+connection a
+statement ok
+UPDATE savepoint_two_conn_t SET v = 99 WHERE id = 2
+
+connection a
+statement ok
+DELETE FROM savepoint_two_conn_t WHERE id = 3
+
+connection b
+query II
+SELECT id, v FROM savepoint_two_conn_t WHERE id IN (2, 3) ORDER BY id
+----
+2 20
+3 30
+
+connection a
+statement ok
+ROLLBACK TO s
+
+# a はまだトランザクション中だが、b は待たずに更新・削除できる
+connection b
+statement ok
+UPDATE savepoint_two_conn_t SET v = 21 WHERE id = 2
+
+connection b
+statement ok
+DELETE FROM savepoint_two_conn_t WHERE id = 3
+
+connection a
+query II
+SELECT id, v FROM savepoint_two_conn_t WHERE id IN (2, 3) ORDER BY id
+----
+2 21
+
+connection a
+statement ok
+COMMIT
+
+# --- 取り消した INSERT の主キーは他の接続が待たずに使える ---
+connection a
+statement ok
+BEGIN
+
+connection a
+statement ok
+SAVEPOINT s
+
+connection a
+statement ok
+INSERT INTO savepoint_two_conn_t VALUES (7, 70)
+
+connection a
+statement ok
+ROLLBACK TO s
+
+connection b
+statement ok
+INSERT INTO savepoint_two_conn_t VALUES (7, 71)
+
+connection a
+statement ok
+COMMIT
+
+query II
+SELECT id, v FROM savepoint_two_conn_t WHERE id = 7
+----
+7 71
+
+# --- 行ロック: セーブポイントの中で取った FOR UPDATE は戻すと外れる ---
+connection a
+statement ok
+BEGIN
+
+connection a
+statement ok
+SAVEPOINT s
+
+connection a
+query I
+SELECT id FROM savepoint_two_conn_t WHERE id = 1 FOR UPDATE
+----
+1
+
+connection b
+statement error (55P03)
+SELECT id FROM savepoint_two_conn_t WHERE id = 1 FOR UPDATE NOWAIT
+
+connection a
+statement ok
+ROLLBACK TO s
+
+connection b
+query I
+SELECT id FROM savepoint_two_conn_t WHERE id = 1 FOR UPDATE NOWAIT
+----
+1
+
+connection a
+statement ok
+ROLLBACK
+
+# --- 行ロック: 外側で取ったロックは、中で強くして戻しても残る ---
+connection a
+statement ok
+BEGIN
+
+connection a
+query I
+SELECT id FROM savepoint_two_conn_t WHERE id = 1 FOR SHARE
+----
+1
+
+connection a
+statement ok
+SAVEPOINT s
+
+connection a
+query I
+SELECT id FROM savepoint_two_conn_t WHERE id = 1 FOR UPDATE
+----
+1
+
+connection a
+statement ok
+ROLLBACK TO s
+
+# 外側の FOR SHARE は残っている
+connection b
+query I
+SELECT id FROM savepoint_two_conn_t WHERE id = 1 FOR SHARE NOWAIT
+----
+1
+
+connection b
+statement error (55P03)
+SELECT id FROM savepoint_two_conn_t WHERE id = 1 FOR UPDATE NOWAIT
+
+connection a
+statement ok
+ROLLBACK
+
+connection b
+query I
+SELECT id FROM savepoint_two_conn_t WHERE id = 1 FOR UPDATE NOWAIT
+----
+1
+
+# --- 解放したロックは外側のトランザクションが持つ ---
+connection a
+statement ok
+BEGIN
+
+connection a
+statement ok
+SAVEPOINT s
+
+connection a
+query I
+SELECT id FROM savepoint_two_conn_t WHERE id = 2 FOR UPDATE
+----
+2
+
+connection a
+statement ok
+RELEASE s
+
+connection b
+statement error (55P03)
+SELECT id FROM savepoint_two_conn_t WHERE id = 2 FOR UPDATE NOWAIT
+
+connection a
+statement ok
+COMMIT
+
+connection b
+query I
+SELECT id FROM savepoint_two_conn_t WHERE id = 2 FOR UPDATE NOWAIT
+----
+2
+
+# --- 親が更新した行を、セーブポイントの中で更新して戻しても親の更新は残る ---
+connection a
+statement ok
+BEGIN
+
+connection a
+statement ok
+UPDATE savepoint_two_conn_t SET v = 100 WHERE id = 4
+
+connection a
+statement ok
+SAVEPOINT s
+
+connection a
+statement ok
+UPDATE savepoint_two_conn_t SET v = 200 WHERE id = 4
+
+connection a
+statement ok
+ROLLBACK TO s
+
+connection a
+query I
+SELECT v FROM savepoint_two_conn_t WHERE id = 4
+----
+100
+
+connection a
+statement ok
+COMMIT
+
+connection b
+query I
+SELECT v FROM savepoint_two_conn_t WHERE id = 4
+----
+100
+
+# --- RR: 他の接続の変更は見えず、自分のセーブポイントの変更は見える ---
+connection a
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+connection a
+query I
+SELECT count(*) FROM savepoint_two_conn_t
+----
+5
+
+connection b
+statement ok
+INSERT INTO savepoint_two_conn_t VALUES (8, 80)
+
+connection a
+statement ok
+SAVEPOINT s
+
+connection a
+statement ok
+INSERT INTO savepoint_two_conn_t VALUES (9, 90)
+
+connection a
+query I
+SELECT count(*) FROM savepoint_two_conn_t
+----
+6
+
+connection a
+statement ok
+ROLLBACK TO s
+
+connection a
+query I
+SELECT count(*) FROM savepoint_two_conn_t
+----
+5
+
+connection a
+statement ok
+INSERT INTO savepoint_two_conn_t VALUES (10, 100)
+
+connection a
+statement ok
+COMMIT
+
+connection b
+query I
+SELECT id FROM savepoint_two_conn_t WHERE id >= 8 ORDER BY id
+----
+8
+10
+
+statement ok
+DROP TABLE savepoint_two_conn_t

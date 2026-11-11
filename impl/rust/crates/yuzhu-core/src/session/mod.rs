@@ -65,7 +65,7 @@ use crate::storage::smgr::RelFileLocator;
 use crate::storage::{SequenceStore, WriteCtx};
 use crate::txn::lock;
 use crate::txn::lock::LockScope;
-use crate::txn::{Snapshot, Transaction, TxnManager, Xid, XidGuard};
+use crate::txn::{Snapshot, SubXact, Transaction, TxnManager, Xid, XidGuard};
 use crate::types::{Datum, Oid, SqlType, TypeEnv, io, oid};
 
 /// Values from the `StartupMessage`.
@@ -1471,8 +1471,8 @@ mod tests {
             assert_eq!(s.transaction_status(), TransactionStatus::Idle);
         }
         sql(&mut s, "begin");
-        assert_eq!(errors(&sql(&mut s, "savepoint a")), vec!["0A000"]);
-        assert_eq!(s.transaction_status(), TransactionStatus::Failed);
+        assert_eq!(tags(&sql(&mut s, "savepoint a")), vec!["SAVEPOINT"]);
+        assert_eq!(s.transaction_status(), TransactionStatus::InBlock);
         sql(&mut s, "rollback");
         for q in ["release savepoint a", "rollback to savepoint a"] {
             sql(&mut s, "begin");
@@ -1490,6 +1490,171 @@ mod tests {
         assert_eq!(s.transaction_status(), TransactionStatus::Failed);
         sql(&mut s, "rollback");
         assert_eq!(s.transaction_status(), TransactionStatus::Idle);
+    }
+
+    fn ok(s: &mut Session, q: &str) {
+        let ev = sql(s, q);
+        assert!(errors(&ev).is_empty(), "{q}: {ev:?}");
+    }
+
+    fn ids(s: &mut Session, q: &str) -> Vec<String> {
+        let ev = sql(s, q);
+        assert!(errors(&ev).is_empty(), "{q}: {ev:?}");
+        data(&ev)
+            .into_iter()
+            .map(|r| r[0].clone().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn rollback_to_savepoint_undoes_rows_and_deletes() {
+        let (tc, mut s) = cl();
+        ok(&mut s, "create table sp (id int)");
+        ok(&mut s, "insert into sp values (0)");
+        ok(&mut s, "begin");
+        ok(&mut s, "insert into sp values (1)");
+        ok(&mut s, "savepoint a");
+        ok(&mut s, "insert into sp values (2)");
+        ok(&mut s, "delete from sp where id = 0");
+        assert_eq!(ids(&mut s, "select id from sp order by id"), ["1", "2"]);
+        assert_eq!(tags(&sql(&mut s, "rollback to a")), vec!["ROLLBACK"]);
+        assert_eq!(ids(&mut s, "select id from sp order by id"), ["0", "1"]);
+        // The savepoint is still there.
+        ok(&mut s, "insert into sp values (3)");
+        ok(&mut s, "rollback to savepoint a");
+        ok(&mut s, "insert into sp values (4)");
+        assert_eq!(
+            ids(&mut s, "select id from sp order by id"),
+            ["0", "1", "4"]
+        );
+        // Another session sees nothing of it before COMMIT.
+        let mut other = tc.session("postgres").unwrap();
+        assert_eq!(ids(&mut other, "select id from sp order by id"), ["0"]);
+        ok(&mut s, "commit");
+        assert_eq!(
+            ids(&mut other, "select id from sp order by id"),
+            ["0", "1", "4"]
+        );
+    }
+
+    #[test]
+    fn release_merges_into_the_enclosing_level() {
+        let (tc, mut s) = cl();
+        ok(&mut s, "create table sp (id int)");
+        ok(&mut s, "begin");
+        ok(&mut s, "savepoint a");
+        ok(&mut s, "insert into sp values (1)");
+        ok(&mut s, "savepoint b");
+        ok(&mut s, "insert into sp values (2)");
+        ok(&mut s, "savepoint c");
+        ok(&mut s, "insert into sp values (3)");
+        assert_eq!(tags(&sql(&mut s, "release b")), vec!["RELEASE"]);
+        // c went with b; only a is left.
+        assert_eq!(errors(&sql(&mut s, "rollback to c")), vec!["3B001"]);
+        ok(&mut s, "rollback to a");
+        assert_eq!(count(&mut s, "sp"), 0);
+        ok(&mut s, "insert into sp values (9)");
+        ok(&mut s, "release a");
+        ok(&mut s, "savepoint a");
+        ok(&mut s, "insert into sp values (10)");
+        ok(&mut s, "savepoint a");
+        ok(&mut s, "insert into sp values (11)");
+        // The innermost one of the same name wins.
+        ok(&mut s, "rollback to a");
+        assert_eq!(ids(&mut s, "select id from sp order by id"), ["9", "10"]);
+        ok(&mut s, "commit");
+        let mut other = tc.session("postgres").unwrap();
+        assert_eq!(
+            ids(&mut other, "select id from sp order by id"),
+            ["9", "10"]
+        );
+    }
+
+    #[test]
+    fn rollback_to_leaves_a_failed_block() {
+        let (_tc, mut s) = cl();
+        ok(&mut s, "create table sp (id int primary key)");
+        ok(&mut s, "begin");
+        ok(&mut s, "insert into sp values (1)");
+        ok(&mut s, "savepoint a");
+        assert_eq!(
+            errors(&sql(&mut s, "insert into sp values (1)")),
+            vec!["23505"]
+        );
+        assert_eq!(s.transaction_status(), TransactionStatus::Failed);
+        ok(&mut s, "rollback to a");
+        assert_eq!(s.transaction_status(), TransactionStatus::InBlock);
+        ok(&mut s, "insert into sp values (2)");
+        // A row inserted by a released subtransaction counts for the unique check.
+        ok(&mut s, "savepoint b");
+        ok(&mut s, "insert into sp values (3)");
+        ok(&mut s, "release b");
+        assert_eq!(
+            errors(&sql(&mut s, "insert into sp values (3)")),
+            vec!["23505"]
+        );
+        ok(&mut s, "rollback to a");
+        // Rolled back rows are gone from the index's point of view.
+        ok(&mut s, "insert into sp values (3)");
+        ok(&mut s, "commit");
+        assert_eq!(count(&mut s, "sp"), 2);
+    }
+
+    #[test]
+    fn savepoints_undo_ddl_and_settings() {
+        let (tc, mut s) = cl();
+        let files = rel_files(&tc);
+        ok(&mut s, "begin");
+        ok(&mut s, "set work_mem = '8MB'");
+        ok(&mut s, "savepoint a");
+        ok(&mut s, "set work_mem = '16MB'");
+        ok(&mut s, "set local enable_seqscan = off");
+        ok(&mut s, "create table spd (id int)");
+        ok(&mut s, "insert into spd values (1)");
+        ok(&mut s, "rollback to a");
+        assert_eq!(val(&mut s, "show work_mem"), "8MB");
+        assert_eq!(val(&mut s, "show enable_seqscan"), "on");
+        assert_eq!(errors(&sql(&mut s, "select * from spd")), vec!["42P01"]);
+        ok(&mut s, "rollback to a");
+        ok(&mut s, "create table spd (id int)");
+        ok(&mut s, "savepoint b");
+        ok(&mut s, "drop table spd");
+        ok(&mut s, "rollback to b");
+        ok(&mut s, "insert into spd values (7)");
+        ok(&mut s, "commit");
+        assert_eq!(ids(&mut s, "select id from spd"), ["7"]);
+        // The files of the two rolled back creations are gone: the same as
+        // one plain CREATE TABLE.
+        ok(&mut s, "checkpoint");
+        let delta = rel_files(&tc) - files;
+        ok(&mut s, "create table spq (id int)");
+        ok(&mut s, "checkpoint");
+        assert_eq!(rel_files(&tc) - files, 2 * delta);
+    }
+
+    #[test]
+    fn a_whole_rollback_ends_open_savepoints() {
+        let (tc, mut s) = cl();
+        ok(&mut s, "create table sp (id int)");
+        ok(&mut s, "begin");
+        ok(&mut s, "insert into sp values (1)");
+        ok(&mut s, "savepoint a");
+        ok(&mut s, "insert into sp values (2)");
+        ok(&mut s, "savepoint b");
+        ok(&mut s, "insert into sp values (3)");
+        ok(&mut s, "rollback");
+        assert_eq!(count(&mut s, "sp"), 0);
+        assert!(tc.cluster.txn_manager().procs().running_xids().is_empty());
+        // COMMIT with savepoints open commits them.
+        ok(&mut s, "begin");
+        ok(&mut s, "savepoint a");
+        ok(&mut s, "insert into sp values (1)");
+        ok(&mut s, "savepoint b");
+        ok(&mut s, "insert into sp values (2)");
+        ok(&mut s, "commit");
+        assert!(tc.cluster.txn_manager().procs().running_xids().is_empty());
+        let mut other = tc.session("postgres").unwrap();
+        assert_eq!(ids(&mut other, "select id from sp order by id"), ["1", "2"]);
     }
 
     #[test]

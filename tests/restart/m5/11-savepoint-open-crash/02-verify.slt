@@ -1,0 +1,34 @@
+# フェーズ 2（クラッシュリカバリのあと）: コミット済みの分だけが残る。未コミットのサブトランザクションの行は
+# 解放したものも含めてすべて無く、更新・削除は無かったことになる。
+
+query IT
+SELECT id, v FROM crm5_11_t ORDER BY id
+----
+1 committed
+2 committed
+30 third-committed
+32 third-after
+
+# 未コミットだった行の主キーは待たされずに使える
+statement ok
+INSERT INTO crm5_11_t VALUES (10, 'new'), (11, 'new'), (12, 'new'), (20, 'new'), (21, 'new'), (31, 'new')
+
+statement ok
+UPDATE crm5_11_t SET v = 'updated' WHERE id IN (1, 2)
+
+query IT
+SELECT id, v FROM crm5_11_t ORDER BY id
+----
+1 updated
+2 updated
+10 new
+11 new
+12 new
+20 new
+21 new
+30 third-committed
+31 new
+32 third-after
+
+statement ok
+DROP TABLE crm5_11_t

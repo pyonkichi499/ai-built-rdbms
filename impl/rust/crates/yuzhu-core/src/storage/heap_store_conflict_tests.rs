@@ -158,6 +158,7 @@ impl World {
             xip: vec![],
             curcid: 1,
             own_xid: Some(Xid(xid)),
+            own_subs: Vec::new(),
         }
     }
 
@@ -543,6 +544,7 @@ fn crosscheck_failure_reports_updated_without_xmax() {
         xip: vec![],
         curcid: 0,
         own_xid: None,
+        own_subs: Vec::new(),
     };
     let r =
         w.ts.heap()

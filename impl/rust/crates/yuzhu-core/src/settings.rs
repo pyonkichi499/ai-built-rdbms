@@ -965,6 +965,13 @@ fn key(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// The parameter values at a SAVEPOINT (see [`Settings::mark`]).
+#[derive(Debug, Clone, Default)]
+pub struct SettingsMark {
+    session: HashMap<String, String>,
+    current: HashMap<String, String>,
+}
+
 /// One session's parameter values.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -1190,6 +1197,32 @@ impl Settings {
             }
         }
         self.current = self.session.clone();
+    }
+
+    /// The values at a SAVEPOINT, for `restore` (ROLLBACK TO SAVEPOINT).
+    pub fn mark(&self) -> SettingsMark {
+        SettingsMark {
+            session: self.session.clone(),
+            current: self.current.clone(),
+        }
+    }
+
+    /// ROLLBACK TO SAVEPOINT: plain SETs and SET LOCALs made after the mark
+    /// are undone. A custom parameter created since then stays defined (empty),
+    /// as with a rolled back transaction.
+    pub fn restore(&mut self, mark: &SettingsMark) {
+        let created: Vec<String> = self
+            .session
+            .keys()
+            .filter(|k| is_custom(k) && !mark.session.contains_key(*k))
+            .cloned()
+            .collect();
+        self.session = mark.session.clone();
+        self.current = mark.current.clone();
+        for k in created {
+            self.session.insert(k.clone(), String::new());
+            self.current.insert(k, String::new());
+        }
     }
 
     /// Current values of the reported parameters (canonical names).

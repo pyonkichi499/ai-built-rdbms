@@ -140,3 +140,10 @@ pgbench / psql / COPY のクライアント互換。設計は `spec/design/m4/`�
 - 付随して直したこと: `LockRows` を実行器に結線（`SELECT ... FOR UPDATE` が行ロックを取っていなかった）、ロック句つき SELECT の XID 割り当てと読み取り専用の 25006、`DeleteExec` の待ち・EvalPlanQual・RR の 40001（`Deleted` は RC で行を飛ばす）。詳細は QUESTIONS.md の M5-RR-Q1〜Q5。
 - 確認結果: `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --workspace` すべて通過（yuzhu-core lib 2472 件、新規 `tests/repeatable_read.rs` 10 件、`stress s0_mixed` を含む）。`tests/slt/m1`〜`m4` と `m5/rr` は pg が 258 中 258 通過、yuzhu が 258 中 253 通過（残り 5 件は RETURNING・VACUUM FULL・search_path の権限・日時演算子・その後始末で、変更前の HEAD でも失敗する。変更前は 8 件失敗）。isolation（`--blocking-detection timeout`）は yuzhu が 26 中 17 通過、`lost-update`・`write-skew-rr`・`rr-update-conflict`・`epq-single`・`lock-strength-matrix` を含む。残りの失敗は QUESTIONS.md の末尾に列挙。
 - 未対応: `isolation` の既定の判定（`pg_isolation_test_session_is_blocked` を `$n` つきで準備する）は `$n` パラメータ未対応で動かない。SAVEPOINT、RETURNING、`$n` とバイナリ形式、簡易削除は M5 の残り。
+
+## M5: SAVEPOINT（2026-11-11 JST）
+
+- `SAVEPOINT` / `RELEASE` / `ROLLBACK TO` を実装した（0A000 をやめた）。サブトランザクションは自前の XID・clog・WAL（COMMIT レコードに `subs`、ROLLBACK TO は XACT ABORT をサブ XID で）を持ち、可視性・行ロック（MultiXact）・DDL のファイル・SET / SET LOCAL・失敗ブロックからの復帰まで PG 17 と揃えた。設計は `spec/design/m5/11-savepoint.md`、判断は QUESTIONS.md の M5-SP-Q1〜Q10。
+- 試験: `tests/slt/m5/savepoint/*`（pg / yuzhu とも通過）、`tests/isolation/specs/savepoint-wait.spec`（yuzhu は `--blocking-detection timeout`。負荷が高いと 1 回だけ揺れたことがある）、`tests/restart/m5/10-*`（restart / crash）と `11-*`（crash）、crash_sim の `savepoint_bank`。
+- 既知の差（KD-4）: ROLLBACK TO はリレーションロックを解放しない／親の行ロックを UPDATE / DELETE が上書きして戻すとロックが外れる。
+- 未了: FK との組み合わせの slt（FK DDL 待ち）、一意検査の待ちの isolation（未配線）、`--protocol extended` での確認。
