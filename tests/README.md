@@ -343,8 +343,7 @@ yuzhu では `--variant yuzhu-m3` を付けて流す（Repeatable Read は M5）
 ### M4 の slt（`tests/slt/m4/`）の構成と運用
 
 - K1: `join` `agg` `subquery` `setop` `cte` `dml`（接頭辞 `jn_` `ag_` `sb_` `so_` `ct_` `dm_`）。
-  `dml/returning.slt.pending` は、yuzhu が `RETURNING_ENABLED` を true にしてから `returning.slt` に改名して有効化する（run.sh は `*.slt` だけを拾う）。
-  有効化すると `tests/slt/m2/dml/update_errors.slt` の `onlyif yuzhu` の `RETURNING` `0A000` が落ちるので、あわせて直す。
+  `dml/returning.slt` は M5 で有効化した（`RETURNING_ENABLED` は true。FROM / USING の列と副問い合わせも通る）。
 - K2: `catalog` `constraint` `index` `ddl` `seq`（接頭辞 `cat_` `cst_` `idx_` `ddl_` `sq_` `sr_` `id_`）と `tests/restart/m4` の idx-* / seq-* など。
   `seq/log_cnt.slt` は yuzhu 専用（`onlyif yuzhu`）なので PostgreSQL では検証していない。
 - K3: `types` `explain` `copy` `psql`（接頭辞 `ty_` `ex_` `cp_` `psql_t_`）。`explain/nodes.slt` の join・集合演算のプラン形は PostgreSQL の選択のまま。

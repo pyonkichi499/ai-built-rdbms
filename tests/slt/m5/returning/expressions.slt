@@ -69,10 +69,17 @@ INSERT INTO returning_expressions_t (id) VALUES (20) RETURNING count(*)
 statement error (42803)
 UPDATE returning_expressions_t SET a = 1 RETURNING sum(a)
 
+# ウィンドウ関数は yuzhu では未実装（パーサが 0A000）。PG は 42P20
+onlyif pg
 statement error (42P20)
 DELETE FROM returning_expressions_t WHERE id = 20 RETURNING sum(a) OVER ()
 
+onlyif pg
 statement error (?s)window functions are not allowed in RETURNING
+DELETE FROM returning_expressions_t WHERE id = 20 RETURNING sum(a) OVER ()
+
+onlyif yuzhu
+statement error (0A000)
 DELETE FROM returning_expressions_t WHERE id = 20 RETURNING sum(a) OVER ()
 
 # 存在しない列・表

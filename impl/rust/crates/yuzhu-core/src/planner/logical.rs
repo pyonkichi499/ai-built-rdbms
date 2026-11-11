@@ -139,6 +139,15 @@ pub struct LRecheck {
     pub extra_cols: Vec<ColId>,
 }
 
+/// DML の `RETURNING`。式は `row_cols`（このノードが定義する、書いた行の列）と、入力の隠し列
+/// （`recheck.extra_cols`）を参照する。`row_cols` = 対象表のユーザー列 ++ システム列 6 個
+/// （ctid, xmin, cmin, xmax, cmax, tableoid。`RETURNING_SYS_COLS`）。
+#[derive(Debug, Clone)]
+pub struct LReturning {
+    pub exprs: Vec<LExpr>,
+    pub row_cols: Vec<ColId>,
+}
+
 impl LRecheck {
     fn exprs(&self) -> impl Iterator<Item = &LExpr> {
         self.qual.iter().chain(self.new_values.iter())
@@ -241,7 +250,7 @@ pub enum LogicalPlan {
         defaults: Vec<Option<PhysExpr>>,
         checks: Vec<PhysCheck>,
         not_null: Vec<bool>,
-        returning: Option<Vec<PhysExpr>>,
+        returning: Option<LReturning>,
     },
     /// `input` の出力: 対象表のユーザー列 ++ ctid ++ 代入する列の新しい値（`new_values` と同じ順）
     /// ++ `recheck.extra_cols`。
@@ -255,7 +264,7 @@ pub enum LogicalPlan {
         new_values: Vec<(usize, ColId)>,
         checks: Vec<PhysCheck>,
         not_null: Vec<bool>,
-        returning: Option<Vec<PhysExpr>>,
+        returning: Option<LReturning>,
         recheck: Option<LRecheck>,
     },
     /// `input` の出力: 対象表のユーザー列 ++ ctid ++ `recheck.extra_cols`。
@@ -265,7 +274,7 @@ pub enum LogicalPlan {
         input: Box<LogicalPlan>,
         old_cols: Vec<ColId>,
         ctid: ColId,
-        returning: Option<Vec<PhysExpr>>,
+        returning: Option<LReturning>,
         recheck: Option<LRecheck>,
     },
 }
@@ -398,10 +407,13 @@ impl LogicalPlan {
             | L::Distinct { .. }
             | L::Sort { .. }
             | L::Limit { .. }
-            | L::LockRows { .. }
-            | L::Insert { .. }
-            | L::Update { .. }
-            | L::Delete { .. } => Vec::new(),
+            | L::LockRows { .. } => Vec::new(),
+            L::Insert { returning, .. }
+            | L::Update { returning, .. }
+            | L::Delete { returning, .. } => returning
+                .iter()
+                .flat_map(|r| r.row_cols.iter().copied())
+                .collect(),
         }
     }
 
@@ -482,14 +494,18 @@ impl LogicalPlan {
                 one_time_filter, ..
             } => one_time_filter.iter().collect(),
             L::LockRows { recheck, .. } => recheck.iter().collect(),
-            L::Update { recheck, .. } | L::Delete { recheck, .. } => {
-                recheck.iter().flat_map(LRecheck::exprs).collect()
+            L::Update {
+                recheck, returning, ..
             }
-            L::Get { .. }
-            | L::CteScan { .. }
-            | L::SetOp { .. }
-            | L::Empty { .. }
-            | L::Insert { .. } => {
+            | L::Delete {
+                recheck, returning, ..
+            } => recheck
+                .iter()
+                .flat_map(LRecheck::exprs)
+                .chain(returning.iter().flat_map(|r| r.exprs.iter()))
+                .collect(),
+            L::Insert { returning, .. } => returning.iter().flat_map(|r| r.exprs.iter()).collect(),
+            L::Get { .. } | L::CteScan { .. } | L::SetOp { .. } | L::Empty { .. } => {
                 vec![]
             }
         }
@@ -517,14 +533,21 @@ impl LogicalPlan {
                 one_time_filter, ..
             } => one_time_filter.iter_mut().collect(),
             L::LockRows { recheck, .. } => recheck.iter_mut().collect(),
-            L::Update { recheck, .. } | L::Delete { recheck, .. } => {
-                recheck.iter_mut().flat_map(LRecheck::exprs_mut).collect()
+            L::Update {
+                recheck, returning, ..
             }
-            L::Get { .. }
-            | L::CteScan { .. }
-            | L::SetOp { .. }
-            | L::Empty { .. }
-            | L::Insert { .. } => {
+            | L::Delete {
+                recheck, returning, ..
+            } => recheck
+                .iter_mut()
+                .flat_map(LRecheck::exprs_mut)
+                .chain(returning.iter_mut().flat_map(|r| r.exprs.iter_mut()))
+                .collect(),
+            L::Insert { returning, .. } => returning
+                .iter_mut()
+                .flat_map(|r| r.exprs.iter_mut())
+                .collect(),
+            L::Get { .. } | L::CteScan { .. } | L::SetOp { .. } | L::Empty { .. } => {
                 vec![]
             }
         }

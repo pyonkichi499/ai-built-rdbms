@@ -36,6 +36,15 @@ pub struct RowMark {
     pub table_name: String,
 }
 
+/// RETURNING の評価行に並べるシステム列の数（ctid, xmin, cmin, xmax, cmax, tableoid）。
+pub const RETURNING_SYS_COLS: usize = 6;
+
+/// `Update` / `Delete` の RETURNING の評価行の幅: 対象表の列 ++ システム列 ++ 入力の隠し列
+/// （入力の行の `fixed` 個目以降）。
+pub fn returning_width(n_user_cols: usize, input_width: usize, fixed: usize) -> usize {
+    n_user_cols + RETURNING_SYS_COLS + input_width.saturating_sub(fixed)
+}
+
 /// `Update` / `Delete` の EvalPlanQual（簡易版）で、最新版に差し替えたあと評価し直す式。
 /// 式は入力の行の位置（`PhysCol::Local`）で参照する。
 #[derive(Debug, Clone)]
@@ -642,7 +651,12 @@ impl PhysicalPlan {
                 out.extend(defaults.iter().flatten().map(|e| (e, 0)));
                 let w = column_map.len();
                 out.extend(checks.iter().map(|c| (&c.expr, w)));
-                out.extend(returning.iter().flatten().map(|e| (e, w)));
+                out.extend(
+                    returning
+                        .iter()
+                        .flatten()
+                        .map(|e| (e, w + RETURNING_SYS_COLS)),
+                );
             }
             P::Update {
                 input,
@@ -650,12 +664,18 @@ impl PhysicalPlan {
                 returning,
                 n_user_cols,
                 recheck,
+                assigned,
                 ..
             } => {
                 out.extend(checks.iter().map(|c| (&c.expr, *n_user_cols)));
-                out.extend(returning.iter().flatten().map(|e| (e, *n_user_cols)));
+                let w = input.width(ctes);
+                out.extend(returning.iter().flatten().map(|e| {
+                    (
+                        e,
+                        returning_width(*n_user_cols, w, *n_user_cols + 1 + assigned.len()),
+                    )
+                }));
                 if let Some(r) = recheck {
-                    let w = input.width(ctes);
                     opt(&r.qual, w, &mut out);
                     out.extend(r.new_values.iter().map(|e| (e, w)));
                 }
@@ -667,9 +687,15 @@ impl PhysicalPlan {
                 recheck,
                 ..
             } => {
-                out.extend(returning.iter().flatten().map(|e| (e, *n_user_cols)));
+                let w = input.width(ctes);
+                out.extend(
+                    returning
+                        .iter()
+                        .flatten()
+                        .map(|e| (e, returning_width(*n_user_cols, w, *n_user_cols + 1))),
+                );
                 if let Some(r) = recheck {
-                    opt(&r.qual, input.width(ctes), &mut out);
+                    opt(&r.qual, w, &mut out);
                 }
             }
             P::Unique { .. }
@@ -1384,7 +1410,8 @@ mod tests {
             recheck: None,
         };
         let widths: Vec<usize> = upd.exprs_with_width(&[]).iter().map(|(_, w)| *w).collect();
-        assert_eq!(widths, [2, 2]);
+        // checks は対象表の列(2)、RETURNING は 対象表の列(2) ++ システム列(6) ++ 入力の隠し列(0)
+        assert_eq!(widths, [2, 8]);
         let mut hj = hash_join(JoinKind::Inner, false);
         if let PhysicalPlan::HashJoin { residual, .. } = &mut hj {
             *residual = Some(eq(local(0), local(4)));

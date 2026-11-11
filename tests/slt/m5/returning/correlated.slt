@@ -1,0 +1,90 @@
+# RETURNING の相関副問い合わせ（対象表の更新後の値を見る）と FROM / USING のシステム列
+
+statement ok
+DROP TABLE IF EXISTS returning_corr_t
+
+statement ok
+DROP TABLE IF EXISTS returning_corr_u
+
+statement ok
+CREATE TABLE returning_corr_t (id int PRIMARY KEY, a int)
+
+statement ok
+CREATE TABLE returning_corr_u (id int, w text)
+
+statement ok
+INSERT INTO returning_corr_u VALUES (1, 'one'), (2, 'two'), (3, 'three')
+
+# INSERT: 新しい行の列で副問い合わせを引く
+query IT
+INSERT INTO returning_corr_t VALUES (1, 10) RETURNING id, (SELECT w FROM returning_corr_u u WHERE u.id = returning_corr_t.id)
+----
+1 one
+
+# UPDATE: 更新後の値を相関で参照する
+query IT
+UPDATE returning_corr_t SET id = 2 WHERE id = 1 RETURNING id, (SELECT w FROM returning_corr_u u WHERE u.id = returning_corr_t.id)
+----
+2 two
+
+query B
+UPDATE returning_corr_t SET a = 20 WHERE id = 2 RETURNING EXISTS (SELECT 1 FROM returning_corr_u u WHERE u.id = returning_corr_t.id AND returning_corr_t.a = 20)
+----
+t
+
+# DELETE: 削除した行の値
+query IT
+DELETE FROM returning_corr_t WHERE id = 2 RETURNING a, (SELECT w FROM returning_corr_u u WHERE u.id = returning_corr_t.id)
+----
+20 two
+
+# 行を作った文より前のスナップショット（自分の挿入は見えない）
+query I
+INSERT INTO returning_corr_t VALUES (5, 50) RETURNING (SELECT count(*) FROM returning_corr_t)
+----
+0
+
+# システム列
+query B
+INSERT INTO returning_corr_t VALUES (6, 60) RETURNING ctid IS NOT NULL AND tableoid = 'returning_corr_t'::regclass AND xmin::text <> '0'
+----
+t
+
+query B
+UPDATE returning_corr_t SET a = 61 WHERE id = 6 RETURNING ctid::text <> '(0,0)' AND tableoid = 'returning_corr_t'::regclass
+----
+t
+
+query B
+DELETE FROM returning_corr_t WHERE id = 6 RETURNING xmin::text <> '0' AND ctid IS NOT NULL
+----
+t
+
+# FROM / USING の表のシステム列
+query B
+UPDATE returning_corr_t SET a = 1 FROM returning_corr_u u WHERE returning_corr_t.id = 5 AND u.id = 1 RETURNING u.tableoid = 'returning_corr_u'::regclass
+----
+t
+
+query B
+DELETE FROM returning_corr_t USING returning_corr_u u WHERE returning_corr_t.id = 5 AND u.id = 1 RETURNING u.ctid IS NOT NULL
+----
+t
+
+# 0 行
+query II
+DELETE FROM returning_corr_t RETURNING id, a
+----
+
+# FROM の列を式の中で使う
+query IT rowsort
+UPDATE returning_corr_u u SET w = u.w || '!' FROM (VALUES (1), (3)) v(i) WHERE u.id = v.i RETURNING u.id, u.w || v.i::text
+----
+1 one!1
+3 three!3
+
+statement ok
+DROP TABLE returning_corr_t
+
+statement ok
+DROP TABLE returning_corr_u

@@ -97,7 +97,7 @@ pgbench / psql / COPY のクライアント互換。設計は `spec/design/m4/`�
 - 同じキーの UPDATE を繰り返すとユニーク検査と等値スキャンが 2 乗で遅くなる（インデックスの項目を削除しない。設計 06 の D6-7 / M4-Q62）。簡易削除（+2〜3 日）を M4 に入れるかの判断が残っている。
 - `shared_buffers` の下限は 512kB（64 フレーム）。64 フレームでの CREATE INDEX と大きなキーの INSERT は、再起動テスト `tests/restart/m4/idx-min-buffers`（`--restart` と `--crash`）で実サーバを確認済み。
 - `check_structure`（B+Tree の検査器）は書き手が止まっているときだけ使える。
-- 差分ファジングの除外: RETURNING、DO、CTAS、REPEATABLE READ / SERIALIZABLE、SAVEPOINT などは未実装（0A000）。`tests/slt/m4/KNOWN-DIFFS.md` に既知の差分一覧がある。
+- 差分ファジングの除外: DO、CTAS、REPEATABLE READ / SERIALIZABLE、SAVEPOINT などは未実装（0A000）。`tests/slt/m4/KNOWN-DIFFS.md` に既知の差分一覧がある。
 - 深い入れ子（500 腕の UNION、1000 項の OR など）は `tests/slt/m4/limits/deep_nesting.slt` で自動回帰テストにした（PostgreSQL と同じ結果）。パーサの深さ上限は 5000（超えると 54001）。
 - 実物の psql 17 での `\d tbl`（テーブルの詳細）は M4 では動かない（M4-Q119）。
 - 承認が要る ★12 件（ディスク形式）は QUESTIONS.md のとおり仮決めのまま。
@@ -140,3 +140,9 @@ pgbench / psql / COPY のクライアント互換。設計は `spec/design/m4/`�
 - 付随して直したこと: `LockRows` を実行器に結線（`SELECT ... FOR UPDATE` が行ロックを取っていなかった）、ロック句つき SELECT の XID 割り当てと読み取り専用の 25006、`DeleteExec` の待ち・EvalPlanQual・RR の 40001（`Deleted` は RC で行を飛ばす）。詳細は QUESTIONS.md の M5-RR-Q1〜Q5。
 - 確認結果: `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test --workspace` すべて通過（yuzhu-core lib 2472 件、新規 `tests/repeatable_read.rs` 10 件、`stress s0_mixed` を含む）。`tests/slt/m1`〜`m4` と `m5/rr` は pg が 258 中 258 通過、yuzhu が 258 中 253 通過（残り 5 件は RETURNING・VACUUM FULL・search_path の権限・日時演算子・その後始末で、変更前の HEAD でも失敗する。変更前は 8 件失敗）。isolation（`--blocking-detection timeout`）は yuzhu が 26 中 17 通過、`lost-update`・`write-skew-rr`・`rr-update-conflict`・`epq-single`・`lock-strength-matrix` を含む。残りの失敗は QUESTIONS.md の末尾に列挙。
 - 未対応: `isolation` の既定の判定（`pg_isolation_test_session_is_blocked` を `$n` つきで準備する）は `$n` パラメータ未対応で動かない。SAVEPOINT、RETURNING、`$n` とバイナリ形式、簡易削除は M5 の残り。
+
+## M5: RETURNING（2026-11-11 JST）
+
+- `RETURNING_ENABLED` を true にした。INSERT / UPDATE / DELETE の RETURNING が Simple / Extended の両方で動く。FROM / USING の列、相関副問い合わせ、システム列（`ctid` `xmin` `tableoid` ほか）も対応（M5-RET-Q1〜Q3）。
+- `tests/slt/m4/dml/returning.slt` を有効化、`m5/returning/correlated.slt` を追加、`m5/rr/rr_two_conn.slt` の `RETURNING id` を戻した。difffuzz の除外針 `RETURNING` はデータ変更 CTE だけの針に置き換えた。
+- 未対応: データ変更 CTE（WITH 内の DML）、ウィンドウ関数（PG の 42P20 でなく 0A000）。

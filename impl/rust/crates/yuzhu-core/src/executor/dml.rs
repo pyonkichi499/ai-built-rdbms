@@ -15,6 +15,33 @@ use crate::storage::{
 use crate::txn::{Snapshot, Xid};
 use crate::types::{Datum, Oid, Row, Tid, TypeEnv, io};
 
+/// RETURNING の式を評価する。評価行は `body`（対象表のユーザー列）++ システム列 6 個（ctid, xmin, cmin, xmax,
+/// cmax, tableoid。`RETURNING_SYS_COLS`）++ `tail`（入力の隠し列）。`tid` は書いた（削除なら消した）版の位置。
+/// `deleted` が true なら `xmax` / `cmax` は削除した文のもの、false なら 0（DELETE の `xmin` / `cmin` は走査から来る）。
+pub fn eval_returning(
+    ctx: &mut ExecCtx<'_>,
+    returning: &[PhysExpr],
+    (rel, w): (&RelHandle, &WriteCtx),
+    (tid, deleted): (Tid, bool),
+    (body, tail): (&[Datum], &[Datum]),
+) -> Result<Row> {
+    let xid = Datum::Xid(w.xid.to_external());
+    let cid = Datum::Cid(w.cid);
+    let (xmax, cmax) = if deleted {
+        (xid.clone(), cid.clone())
+    } else {
+        (Datum::Xid(0), Datum::Cid(0))
+    };
+    let mut row: Row = Vec::with_capacity(body.len() + 6 + tail.len());
+    row.extend_from_slice(body);
+    row.extend([Datum::Tid(tid), xid, cid, xmax, cmax, Datum::Oid(rel.oid)]);
+    row.extend_from_slice(tail);
+    returning
+        .iter()
+        .map(|e| super::eval::eval(e, &row, ctx))
+        .collect()
+}
+
 /// 行をヒープに書き、`rel.indexes` の各索引に項目を入れる。
 ///
 /// ヒープの書き込みが失敗したら索引には触らない。索引の挿入が失敗しても、ヒープの版とそれまでに入れた

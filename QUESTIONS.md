@@ -350,3 +350,13 @@
   - `DeleteExec` は待ちも EvalPlanQual も RR の 40001 も無く、並行更新に当たると XX000 だった。`delete_row`（待ち・FK の after_delete）を使い、RC は最新版をロックして `recheck` を評価し直し、RR は 40001 にする。`Deleted`（相手が先に削除）は RC では行を飛ばす（以前は XX000。planner の単体テスト `self_modified_rows` の期待を直した）。
 - **M5-RR-Q5 `tests/slt/m5/rr/rr_two_conn.slt` の `UPDATE ... RETURNING id`（0 行）は RETURNING 未実装のため `statement ok` の UPDATE に変えた。** pg でも結果は同じ。RETURNING 実装後に戻してもよい。
 - **残っている失敗（RR の対象外）**: `isolation` の `deadlock-*` `for-update-nowait-skip` `lock-table-queue` `idle-session-lock-release`（timeout 判定の揺れ、RETURNING、ALTER ADD COLUMN）、`unique-wait` `index-unique-wait`（一意検査の待ちが未配線）、`fk-parent-delete-race`（FK の DDL）、`vacuum-line-pointer-reuse`。`slt/m5/rowlock` の `for_key_share`（KD-1）、`for_update_errors` `for_update_limit_order`（サブクエリ内の FOR UPDATE）。`--blocking-detection pg`（既定）は `$n` パラメータ未対応で動かないので `timeout` で実行した。
+
+## M5: RETURNING の解禁で決めたこと（2026-11-11 JST。推奨案で進めた）
+
+- **M5-RET-Q1 `RETURNING_ENABLED` を true にした（M4-Q24 の解禁条件を満たした）。** INSERT / UPDATE / DELETE の RETURNING が Simple / Extended の両方で行を返す（Extended は Parse の Describe で RowDescription、Execute で DataRow。COPY は対象外のまま）。
+- **M5-RET-Q2 FROM / USING の列と副問い合わせも RETURNING に書ける（KD-26 を解消、05-Q4 の「変えたい場合」を採用）。** 論理プランの `returning` を `LReturning { exprs: LExpr, row_cols }` にして、`row_cols`（書いた行の列。対象表のユーザー列 ++ システム列 6 個）を `defines` に入れた。式は対象表の列を `row_cols`、FROM / USING の列を入力の隠し列（`recheck.extra_cols`。無ければ作る）で参照し、物理化で `row_cols ++ extra_cols` の位置に降ろす。実行器の評価行は `対象表の行 ++ システム列 6 個 ++ 入力の隠し列` を `eval_returning` が組み立てる。相関副問い合わせは対象表の「更新後の値」を見る（スコープの `rte 0` を `row_cols` に向け替えて下ろす）。副問い合わせはその文のスナップショットで評価される。
+- **M5-RET-Q3 システム列の値。** `ctid` は書いた版（DELETE は消した版）、`tableoid`、INSERT / UPDATE の `xmin` / `cmin` は現在の XID / CID、`xmax` / `cmax` は INSERT / UPDATE で 0、DELETE は現在の XID / CID。DELETE の `xmin` / `cmin` は走査が読んだ版の値。FROM / USING の表のシステム列は走査の値。PG との差: UPDATE 後の `xmax` が PG は 0 だが行ロックを取った場合は異なり得る（テストでは使わない）。
+- **M5-RET-Q4 ウィンドウ関数は yuzhu 全体で未実装（パーサの 0A000）のため、`RETURNING sum(a) OVER ()` は PG の 42P20 でなく yuzhu は 0A000。** `tests/slt/m5/returning/expressions.slt` は `onlyif pg` / `onlyif yuzhu` に分けた。
+- **M5-RET-Q5 `tests/slt/m4/dml/returning.slt.pending` を `returning.slt` に改名して有効化し、KD-26 の `0A000` 期待を実結果に直した。** `tests/slt/m5/rr/rr_two_conn.slt` の `UPDATE ... RETURNING id`（0 行）を戻した（M5-RR-Q5 の解消）。`tests/slt/m5/returning/correlated.slt` を足した（相関副問い合わせ、システム列、FROM / USING のシステム列）。
+- **M5-RET-Q6 difffuzz の除外針 `RETURNING` を外し、データ変更 CTE（`WITH u AS (UPDATE` / `WITH d AS (DELETE`。KD-4 で yuzhu は 0A000）だけの針に置き換えた。** dml 領域をシード 1・7 で 2,300 ケース流して差分 0（PG 17 と比較）。
+- **残り:** データ変更 CTE（WITH 内の INSERT / UPDATE / DELETE）は 0A000 のまま。`ON CONFLICT ... RETURNING` は ON CONFLICT 自体が未実装。EXPLAIN で RETURNING の相関副問い合わせの SubPlan は表示しない。

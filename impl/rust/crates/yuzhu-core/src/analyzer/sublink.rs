@@ -63,9 +63,6 @@ impl Analyzer<'_> {
     /// 副問い合わせ式 1 つを解析する。
     pub(super) fn analyze_sublink(&self, e: &Expr, cx: &ExprCtx<'_>) -> Result<BoundExpr> {
         let span = e.span();
-        if cx.kind == ParseExprKind::Returning {
-            return Err(super::not_supported("subquery in RETURNING", span));
-        }
         if let Some(what) = sublink_forbidden_in(cx.kind) {
             return Err(
                 Error::not_supported(format!("cannot use subquery in {what}")).with_span(span),

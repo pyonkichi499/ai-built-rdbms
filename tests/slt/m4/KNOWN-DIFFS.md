@@ -31,7 +31,7 @@ yuzhu だけで意味を持つ検査は `# YUZHU-ONLY: 理由`。PG 側 `skipif 
 | KD-23 | 外側の列を参照する CTE のうち、`MATERIALIZED` の明示と揮発性のものは `0A000`（それ以外はインラインで通る。R-05） | 05-Q5、04-Q11、02-Q5 |
 | KD-24 | `generate_series(numeric, ...)` / 日時版 / `generate_series(1, 10.5)` は `42883`。FROM 句の `generate_series` 以外の関数は `0A000` | 09、03-Q11 |
 | KD-25 | `EXPLAIN` のプランの選び方（インデックスを小さな表でも使う、`Hash Right Join` の向きなど）と SubPlan の番号（InitPlan の位置はその階層の根で PostgreSQL と同じ。R-06） | 04 §2.2、04-Q7 |
-| KD-26 | `RETURNING` に FROM / USING の列を使うと `0A000`（`RETURNING` 自体が M4 後半・任意） | 05-Q4、03-Q14 |
+| KD-26 | （解消: M5 で `RETURNING` に FROM / USING の列と副問い合わせを使えるようにした。M5-RET-Q2） | 05-Q4、03-Q14 |
 | KD-27 | SELECT 句の集合返却関数は `0A000` | 00 §3 |
 | KD-28 | `transaction_timeout` は受け付けるだけで強制しない | 10-Q8 |
 | KD-29 | `CREATE SCHEMA` / `CREATE DATABASE` は M5。compat テストは `postgres` データベースの `public` だけで動く | 00 §3（§7.1 の C-12） |
