@@ -2,6 +2,8 @@
 
 最終更新: 2026-10-16（M1〜M4 完了。M5 は REPEATABLE READ まで実装）
 
+> **作業中の引き継ぎあり: まず `HANDOFF.md` を読むこと（2026-11-16 の M5 並列作業の状態）。**
+
 ## 完了したこと
 
 - 要件定義書（Claude Docs）: <https://claude.ai/code/artifact/9381e901-9f2a-49a4-9bb2-479295dde6e2>
