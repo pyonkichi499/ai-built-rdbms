@@ -54,3 +54,8 @@ worktree はすべて `.claude/worktrees/` の下。どれも開始時に「LICE
 3. `wf_8aaa460f-e51` の Integrate が取り込まなかったブランチ（datetime・dmlcte・alter と、失敗したもの）を dev に `git merge --no-ff` で統合する。統合後は、cargo の fmt / clippy / test、`tests/run.sh` の pg・yuzhu × simple・extended、isolation、yuzhu の `--restart` / `--crash` を流す。
 4. PROGRESS.md を最新化し（11/08 のあと、SAVEPOINT・RETURNING・FK と今回の作業が抜けている）、`tests/done-check.sh` で M5 の完了判定を流す。
 5. 統合が済んだ worktree・ブランチ、`/home/sandbox/cargo-target-*`、`/home/sandbox/yuzhu-data-*` を片付け、このファイルを消す。
+
+## 5. 補足
+
+- 以前の引き継ぎ資料（2026-10-04、Docker への移行時。中身は古い）はこのファイルで上書きした。`git show 5e42f81:HANDOFF.md` で読める。その「ユーザーの作業スタイル」の節はいまも有効（CLAUDE.md の「作業の進め方」とほぼ同じ）。
+- 時刻はすべて JST で書く。
